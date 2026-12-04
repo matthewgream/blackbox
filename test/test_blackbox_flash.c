@@ -51,6 +51,21 @@ int main(void) {
       assert(k == 10); }
     printf("  esp-flash round-trip ok (10 records)\n");
 
+    /* AND A BUFFER TOO NARROW FOR A RECORD IS AN ERROR, NOT A SHORTER RECORD (2026-12-04). This
+     * backend capped the copy, advanced past the whole record and returned the truncated length, so
+     * a caller with a buffer under BLACKBOX_LINE_MAX put records with their tails missing on the
+     * air and nothing said so. Found in the project that uses this backend on a radio node, where
+     * the frames are narrower than a record. The walk must still make progress, which is the
+     * second assertion. */
+    { size_t cur = 0; char tiny[8]; int cut = 0, whole = 0;
+      for (;;) {
+          const int r = blackbox_pull(&h, &cur, tiny, sizeof tiny);
+          if (r == 0) break;
+          if (r == BLACKBOX_PULL_TOOLONG) cut++; else whole++;
+      }
+      assert(cut == 10 && whole == 0); }
+    printf("  esp-flash pull-toolong ok (10 cut, none mistaken for a whole record)\n");
+
     /* circular wrap + eviction: push far past capacity; expect a bounded, most-recent window */
     blackbox_clear(&h);
     const int N = 2000;

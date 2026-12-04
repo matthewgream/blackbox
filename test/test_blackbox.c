@@ -108,6 +108,40 @@ int main(void) {
     blackbox_status(&h, &st);
     assert(st.count == 0);
 
+    /* A RECORD THAT DOES NOT FIT THE CALLER'S BUFFER SAYS SO (BLACKBOX_PULL_TOOLONG, 2026-12-04).
+     * It used to return the truncated length like any other success, and a truncated CSV line still
+     * parses -- one field short, or one byte short of a hex frame -- so a caller with a buffer
+     * narrower than BLACKBOX_LINE_MAX published records with their tails missing and nothing said
+     * anything. Both properties matter: the REPORT, and that the cursor still advances past the
+     * whole record so a walk continues with the next one instead of re-reading a tail as a record
+     * of its own. Asserted against whichever backend this build is, since each truncates its own
+     * way (fgets splits the line; the flash backend caps the copy). */
+    {
+        blackbox_enable(&h, true);               /* the group above left it off */
+        blackbox_clear(&h);
+        for (int i = 0; i < 3; i++) { evt_t e = { (uint8_t)(i + 1), (uint16_t)(700 + i) }; assert(blackbox_insert(&h, &cfg_evt, &e) == 0); }
+        assert(blackbox_flush(&h) == 0);
+        size_t c = 0;
+        char full[BLACKBOX_LINE_MAX];
+        int whole = 0;
+        while (blackbox_pull(&h, &c, full, sizeof full) > 0) whole++;
+        assert(whole == 3);                      /* a buffer the module's own size reads them all */
+
+        char tiny[8];                            /* every record is longer than this */
+        size_t t = 0;
+        int cut = 0, other = 0;
+        for (;;) {
+            const int r = blackbox_pull(&h, &t, tiny, sizeof tiny);
+            if (r == 0) break;
+            if (r == BLACKBOX_PULL_TOOLONG) { cut++; assert(strlen(tiny) <= sizeof(tiny) - 1); }
+            else { other++; }
+        }
+        assert(cut == 3);                        /* three records, three refusals ... */
+        assert(other == 0);                      /* ... and not one tail mistaken for a record */
+        printf("  pull-toolong ok (%d record(s) reported as cut, none split in two)\n", cut);
+        blackbox_clear(&h);
+    }
+
     /* default (enabled=false) must record nothing */
     blackbox_config_t cfg2 = cfg; cfg2.enabled = false;
     blackbox_handle_t h2;

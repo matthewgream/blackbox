@@ -162,7 +162,17 @@ void blackbox_tick  (blackbox_handle_t *h, uint32_t dt_ms);
 int  blackbox_flush (blackbox_handle_t *h);
 
 /* Iterate stored records as raw CSV lines ("load"). Start with *cursor = 0; returns line length
- * (>0) and advances *cursor, 0 at end, <0 on error. */
+ * (>0) and advances *cursor, 0 at end, <0 on error.
+ *
+ * BLACKBOX_PULL_TOOLONG IS THE ONE ERROR A CALLER MAY WANT TO ACT ON: the record did not fit in
+ * `n` bytes. `line` then holds as much of it as fits, NUL-terminated, and the cursor has advanced
+ * PAST THE WHOLE RECORD -- so pulling again continues with the next one rather than re-reading a
+ * tail. Until 2026-12-04 that case returned the truncated length like any other success, and a
+ * truncated CSV line still parses (one field short, or one byte short of a hex frame), so a caller
+ * with a buffer narrower than BLACKBOX_LINE_MAX silently published records with their tails
+ * missing. Size the buffer at BLACKBOX_LINE_MAX and this cannot happen; test for it and a caller
+ * that cannot be sized that way at least knows. */
+#define BLACKBOX_PULL_TOOLONG (-2)
 int  blackbox_pull  (blackbox_handle_t *h, size_t *cursor, char *line, size_t n);
 
 void blackbox_clear (blackbox_handle_t *h);
@@ -617,8 +627,18 @@ int blackbox_pull(blackbox_handle_t *h, size_t *cursor, char *line, size_t n) {
     if (fseek(f, (long)*cursor, SEEK_SET) != 0) { (void)fclose(f); return 0; }
     char *g = fgets(line, (int)n, f);
     if (!g) { (void)fclose(f); return 0; }
+    /* DID THE WHOLE RECORD FIT? fgets stops at n-1 and leaves the rest of the line in the file, so
+     * without this the next pull would return the TAIL as if it were a record of its own -- one
+     * silent truncation turning into two plausible records. Skip to the newline, report it. */
+    int toolong = 0;
+    if (strchr(line, '\n') == NULL) {
+        int c;
+        while ((c = fgetc(f)) != EOF && c != '\n') { }
+        toolong = (c != EOF || strlen(line) == n - 1);
+    }
     *cursor = (size_t)ftell(f);
     (void)fclose(f);
+    if (toolong) return BLACKBOX_PULL_TOOLONG;
 #elif BLACKBOX_PERSIST == BLACKBOX_PERSIST_ESP_FLASH
     blackbox_flash_be_t *be = (blackbox_flash_be_t *)h->be;
     if (*cursor == 0) {
@@ -643,7 +663,9 @@ int blackbox_pull(blackbox_handle_t *h, size_t *cursor, char *line, size_t n) {
         const uint32_t copy = ((uint32_t)len < (uint32_t)(n - 1)) ? (uint32_t)len : (uint32_t)(n - 1);
         (void)esp_partition_read(be->part, (uint32_t)*cursor + 2u, line, copy);
         line[copy] = '\0';
-        *cursor += 2u + (size_t)len;
+        *cursor += 2u + (size_t)len;            /* past the WHOLE record either way: a walk, not a read */
+        if (copy < (uint32_t)len)               /* it did not fit, and the caller is told so */
+            return BLACKBOX_PULL_TOOLONG;
         return (int)strlen(line);               /* stored without a newline — nothing to strip */
     }
 #else
@@ -651,11 +673,14 @@ int blackbox_pull(blackbox_handle_t *h, size_t *cursor, char *line, size_t n) {
     const char *base = h->pool_base + *cursor;
     const size_t left = h->pool_len - *cursor;
     const char *nl = memchr(base, '\n', left);
-    size_t ll = nl ? (size_t)(nl - base) + 1u : left;
+    size_t ll = nl ? (size_t)(nl - base) + 1u : left;   /* the record, newline included */
+    const size_t content = nl ? ll - 1u : ll;           /* and without it: what the caller gets */
     size_t copy = (ll < n - 1) ? ll : n - 1;
     memcpy(line, base, copy);
     line[copy] = '\0';
-    *cursor += ll;
+    *cursor += ll;                                      /* past the WHOLE record either way */
+    if (content > n - 1)                                /* it did not fit, and the caller is told so */
+        return BLACKBOX_PULL_TOOLONG;
 #endif
     size_t len = strlen(line);                  /* strip the trailing newline for the caller */
     if (len && line[len - 1] == '\n') line[--len] = '\0';
