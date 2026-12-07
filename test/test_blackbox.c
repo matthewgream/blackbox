@@ -62,6 +62,30 @@ int main(void) {
     blackbox_status(&h, &st);
     assert(st.count == 1);
     printf("  filter ok (filtered=%u, tag_bytes=%zu)\n", st.filtered, sizeof(blackbox_tag_t));
+
+    /* CLEAR EMPTIES THE LIST AND LEAVES THE MODE (2026-12-07). It used to set the mode OFF as well,
+       so the obvious swap-one-filter-for-another -- mode(INCLUDE), clear, add -- recorded EVERYTHING
+       instead of only the new tag. The two assertions below are the two halves of the new contract:
+       the mode survives the clear, and an EMPTY list records everything whatever the mode says,
+       because "include none of it" would stop the recorder dead and a recorder that stops silently
+       is the one failure you find out about when you need the records. */
+    blackbox_filter_mode(&h, BLACKBOX_FILTER_INCLUDE);
+    blackbox_filter_add(&h, "LC");
+    blackbox_filter_clear(&h);
+    blackbox_status(&h, &st);
+    assert(st.filter_mode == BLACKBOX_FILTER_INCLUDE);     /* the mode SURVIVED the clear */
+    assert(st.filter_count == 0);                          /* and the list did not */
+    blackbox_clear(&h);
+    (void)blackbox_insert(&h, &cfg_evt, &ef);              /* include-with-nothing-listed: no intent */
+    blackbox_status(&h, &st);
+    assert(st.count == 1);                                 /* ... so it records, and does not go dark */
+    blackbox_filter_add(&h, "XX");                         /* and the moment a tag lands, it bites */
+    (void)blackbox_insert(&h, &cfg_evt, &ef);
+    blackbox_status(&h, &st);
+    assert(st.count == 1);                                 /* LC is not XX: filtered, as asked */
+    printf("  filter clear ok (mode survives, empty list records, first tag bites)\n");
+
+    blackbox_filter_mode(&h, BLACKBOX_FILTER_OFF);
     blackbox_filter_clear(&h);
     blackbox_clear(&h);
 

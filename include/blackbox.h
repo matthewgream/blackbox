@@ -194,11 +194,24 @@ void blackbox_enable(blackbox_handle_t *h, bool on);
 bool blackbox_validate(blackbox_handle_t *h);
 
 /* Record-type filter: pack `tag` (≤ BLACKBOX_TAG_MAX chars) and include/exclude it; matching on
- * insert is an integer compare. Default mode is OFF (record everything). */
+ * insert is an integer compare. Default mode is OFF (record everything).
+ *
+ * THE MODE AND THE LIST ARE INDEPENDENT, and `clear` empties the LIST only. Until 2026-12-07 it
+ * also set the mode to OFF, which made the obvious way to swap one filter for another record
+ * everything:
+ *
+ *     blackbox_filter_mode(&h, BLACKBOX_FILTER_INCLUDE);   // only frames, please
+ *     blackbox_filter_clear(&h);                           // forget the old tags  <-- mode OFF too
+ *     blackbox_filter_add(&h, "FRX");                      // ... and the mode never came back
+ *
+ * It mattered because of the DIRECTION it failed in: a node told to capture only frames captured
+ * the lot instead and evicted them, and on a busy site that is the dump margin going to zero as
+ * well. The console exposes `clear` beside `off`/`include`/`exclude` as though the four were
+ * independent, which is now true. A caller that wants filtering off says so with `_mode(OFF)`. */
 void blackbox_filter_mode  (blackbox_handle_t *h, uint8_t mode);    /* BLACKBOX_FILTER_*   */
 int  blackbox_filter_add   (blackbox_handle_t *h, const char *tag); /* 0 ok, -1 list full  */
 void blackbox_filter_remove(blackbox_handle_t *h, const char *tag);
-void blackbox_filter_clear (blackbox_handle_t *h);
+void blackbox_filter_clear (blackbox_handle_t *h);                  /* the LIST, not the mode */
 blackbox_tag_t blackbox_tag_pack(const char *tag);
 
 void blackbox_deinit(blackbox_handle_t *h);
@@ -384,6 +397,20 @@ blackbox_tag_t blackbox_tag_pack(const char *tag) {
 
 static bool blackbox__filter_pass(const blackbox_handle_t *h, blackbox_tag_t t) {
     if (h->filter.mode == BLACKBOX_FILTER_OFF) return true;
+    /* AN EMPTY LIST EXPRESSES NO INTENT, whichever mode is set, so it records everything. This
+     * became reachable on 2026-12-07, when `_clear` stopped forcing the mode OFF: a bare
+     * `mode(INCLUDE)` with nothing listed reads arithmetically as "include none of it" and would
+     * stop the recorder dead -- and a FLIGHT RECORDER that silently stops is the one failure you
+     * discover only when you need the records. The empty list is also exactly the state the
+     * swap-one-filter-for-another sequence passes THROUGH, between the clear and the first add, so
+     * the arithmetic reading would lose every record written in that gap.
+     *
+     * So the fail direction is chosen rather than inherited: full, never silent. It also keeps
+     * `clear` behaving as it always did -- records everything afterwards -- which makes the change
+     * above a pure fix of the mode being forgotten, and not a fix with a new way to lose data in
+     * it. `diag filter` echoes `filter=include(0)` after every change, which is where an operator
+     * sees that the mode is set and the list is not yet. */
+    if (h->filter.count == 0) return true;
     bool found = false;
     for (uint8_t i = 0; i < h->filter.count; i++)
         if (h->filter.tags[i] == t) { found = true; break; }
@@ -801,7 +828,7 @@ void blackbox_filter_remove(blackbox_handle_t *h, const char *tag) {
         }
 }
 void blackbox_filter_clear(blackbox_handle_t *h) {
-    if (h) { h->filter.count = 0; h->filter.mode = BLACKBOX_FILTER_OFF; }
+    if (h) h->filter.count = 0;   /* the LIST only: the mode is a separate decision, see the header */
 }
 
 void blackbox_deinit(blackbox_handle_t *h) {
