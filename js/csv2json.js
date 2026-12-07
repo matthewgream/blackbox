@@ -11,6 +11,12 @@
  * The struct's field names become the JSON keys (numeric C types → numbers, else strings). Dynamic
  * (the header is parsed each run — fast, no codegen). Usable as a CLI or an importable module.
  *
+ * ONE EXCEPTION TO "numeric C types → numbers", and the record itself is what declares it: a column
+ * written `0x…` is an IDENTIFIER spelled in hex — a station id, a node address — and keeps its own
+ * spelling as a string rather than becoming a decimal number nobody writes it in. The marker is in
+ * the DATA, not in the schema, so no per-field annotation is needed and a reader that does want the
+ * number still has one: JavaScript's Number("0xF1B") is 3867.
+ *
  *   CLI:     csv2json --definitions=records.h < records.csv > records.json
  *   module:  const { parseDefinitions, csvLineToJson } = require('blackbox/js/csv2json');
  *
@@ -20,6 +26,13 @@
 
 function isNumericType(t) {
     return /^(u?int(8|16|32|64)?_t|u?int|short|long|float|double|size_t|bool)$/.test(t);
+}
+
+// An identifier spelled in hex by the record itself (`0xF1B`): the value says so, so the schema
+// need not. Kept verbatim, because the spelling is the point — it is how every log line and MQTT
+// topic names the same thing, and converting it to 3867 is what made a dump incomparable by eye.
+function isHexSpelled(v) {
+    return typeof v === 'string' && /^0[xX][0-9a-fA-F]+$/.test(v);
 }
 
 // Parse a record header → { TAG: [ {name, type}, … ] } in declaration (== CSV column) order.
@@ -63,7 +76,7 @@ function csvLineToJson(line, schema) {
     for (let i = 0; i < fields.length; i++) {
         const v = cols[2 + i];
         if (v === undefined) break;
-        obj[fields[i].name] = fields[i].numeric ? Number(v) : v;
+        obj[fields[i].name] = fields[i].numeric && !isHexSpelled(v) ? Number(v) : v;
     }
     return obj;
 }
@@ -72,7 +85,7 @@ function csvToJson(csvText, schema) {
     return csvText.split('\n').map(l => l.trim()).filter(Boolean).map(l => csvLineToJson(l, schema));
 }
 
-module.exports = { parseDefinitions, csvLineToJson, csvToJson, isNumericType };
+module.exports = { parseDefinitions, csvLineToJson, csvToJson, isNumericType, isHexSpelled };
 
 if (require.main === module) {
     const fs = require('fs');

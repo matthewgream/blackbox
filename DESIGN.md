@@ -131,6 +131,15 @@ csv2json --definitions=/path/records.h  < records.csv  > records.json
 
 It parses the record structs → `tag → [field name, type]`, then maps each CSV line's positional
 columns onto those names — the **struct field name is the JSON key**, numbers bare, `str` quoted.
+
+**One exception, declared by the DATA and not by the schema:** a column an encoder wrote `0x…`
+is an **identifier spelled in hex** — a station id, a node address — and keeps its spelling as a
+string rather than becoming a decimal number nobody writes it in. So no per-field annotation is
+needed, a consumer that wants the number still has `Number("0xF1B") === 3867`, and a decoder on the
+C side that parses with base `0` reads both that spelling and any record stored before a project
+adopted it. Costs two characters in a line; buys a column that every reader gets right without
+being told. (Why it matters: a recorder is read by a person comparing a dump against a log, and
+`3867` beside `F1B` does not look like the same node. See `test/csv2json_test.js`.)
 Used wherever records leave CSV for JSON: the **gateway answering a request for records**, or a
 **bench host decoding a USB export**. One header, two consumers (the C encoder + `csv2json`) that
 can't drift. Being a module, the JS master / a web UI can `import` it instead of shelling out.
