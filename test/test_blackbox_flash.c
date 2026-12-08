@@ -227,7 +227,18 @@ int main(void) {
       }
       assert(k == 10);                                      /* and READABLE, not merely counted */
       assert(last == 9); }                                  /* the unflushed records are all there */
-    printf("  esp-flash recovers an INTACT pool across a panic reset (10 records: 6 flushed + 4 staged)\n");
+    /* AND IT SAYS SO OUT LOUD NOW (2026-12-08). The hardware trial that should have confirmed this
+       on silicon could not: after a reboot `count` is RECOMPUTED by scanning the partition rather
+       than carried forward, the fresh-pool branch counts no corruption, and every byte total is
+       confounded by the records the new boot inserts -- so two deliberate panics on an esp32-c3
+       produced numbers consistent with BOTH answers. `adopted` is the missing instrument: the only
+       moment the answer exists is inside the adopt branch, and nothing was recording it.
+       FOUR RECORDS, NOT TEN: what was ADOPTED is the staged window, and the six already in flash
+       were never in the pool to be adopted. Asserting 4 rather than "non-zero" is what makes this
+       a measurement -- it says the mechanism carried exactly what was at risk. */
+    assert(st.adopted == 4);
+    assert(st.adopted_bytes > 0 && st.adopted_bytes < cfg.pool_sz);
+    printf("  esp-flash recovers an INTACT pool across a panic reset (10 records: 6 flushed + 4 staged, adopted=%u reported)\n", (unsigned)st.adopted);
 
     /* AND THE OTHER HALF OF THE ANSWER, which the entry conflates into one risk: a BROWNOUT is not a
      * panic. RTC RAM does not survive losing the rail, so the pool comes back as garbage, its
@@ -263,7 +274,12 @@ int main(void) {
     assert(blackbox_init(&h6, &cfg) == 0);
     blackbox_status(&h6, &st);
     assert(st.count == 0);                                  /* staged only, so lost -- by physics */
-    printf("  esp-flash: an ordinary staged record does NOT survive a brownout (0 of 1)\n");
+    /* AND `adopted` READS ZERO HERE, which is what makes it a measurement rather than a decoration.
+       A field that is non-zero after a panic proves nothing unless it is ZERO when the pool really
+       was lost -- otherwise "adopted=4" above could be any constant. This is the same pool, the
+       same init, and the only difference is that the canaries are gone. */
+    assert(st.adopted == 0 && st.adopted_bytes == 0);
+    printf("  esp-flash: an ordinary staged record does NOT survive a brownout (0 of 1, adopted=0 reported)\n");
 
     /* AND NOW WITH ONE -- AND THE PROPERTY IS BETTER THAN "the critical record survives".
      * `blackbox_flush` drains the WHOLE staged pool, so a critical record CHECKPOINTS everything

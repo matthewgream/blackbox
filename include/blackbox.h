@@ -142,6 +142,18 @@ typedef struct {
     uint32_t max_bytes;             /* current bound (0 = unbounded)                              */
     uint8_t  used_pct;              /* store fullness, 0..100                                      */
     uint32_t uptime_ms;             /* ms accumulated via blackbox_tick since init                */
+    /* WHAT INIT FOUND IN THE POOL, which is the one thing this recorder could not say about itself.
+     * A surviving pool is adopted when both canaries are intact -- that is the mechanism the header
+     * promises survives a panic -- and until now NOTHING REPORTED WHETHER IT HAD. The question
+     * "did my staged records survive the crash?" was unanswerable on hardware: every total after a
+     * reboot is confounded by the records the new boot inserts, `count` is RECOMPUTED at init
+     * rather than carried forward, and the fresh-pool branch counts no corruption. So two
+     * deliberate panics on an esp32-c3 produced numbers consistent with BOTH answers.
+     * NON-ZERO MEANS A POOL SURVIVED AND WAS TAKEN UP; zero means init started fresh, which is the
+     * ordinary cold boot and also what a lost pool looks like. Read it once after a crash and the
+     * question is closed. */
+    uint32_t adopted;               /* records taken up from a surviving pool at init (0 = fresh)  */
+    uint32_t adopted_bytes;         /* and their bytes -- compare against pool_sz                  */
 } blackbox_status_t;
 
 /* Section flags for blackbox_status_str(). */
@@ -159,6 +171,8 @@ typedef struct {
     size_t   pool_cap;              /* record capacity = pool_sz - front - back                    */
     size_t   pool_len;              /* record bytes currently staged/stored                        */
     uint32_t count, dropped, filtered, inserted, flushes, stored_bytes, corruptions;
+    /* SET ONCE AT INIT and never again: what a surviving pool handed over (see blackbox_status_t). */
+    uint32_t adopted, adopted_bytes;
     uint32_t max_records, max_bytes;/* runtime bound (from config; changeable via blackbox_bound) */
     uint32_t flush_timer_ms;        /* accumulated by blackbox_tick, reset on a BATCH_TIME flush  */
     uint32_t uptime_ms;             /* accumulated by blackbox_tick, monotonic                    */
@@ -576,8 +590,13 @@ int blackbox_init(blackbox_handle_t *h, const blackbox_config_t *cfg) {
         const uint32_t len = blackbox__rd32(cfg->pool + 4);
         if ((size_t)len <= h->pool_cap) {
             h->pool_len = len;
-            h->count += blackbox__pool_lines(h);
+            const uint32_t lines = blackbox__pool_lines(h);
+            h->count += lines;
             h->stored_bytes += (uint32_t)h->pool_len;
+            /* RECORDED BECAUSE THE ADOPTION IS THE EVIDENCE. This is the only moment the answer
+               exists -- one line later the new boot's own records make every total ambiguous. */
+            h->adopted = lines;
+            h->adopted_bytes = (uint32_t)h->pool_len;
         } else {
             h->pool_len = 0;
             blackbox__pool_stamp(h);
@@ -849,6 +868,8 @@ bool blackbox_status(blackbox_handle_t *h, blackbox_status_t *out) {
     out->max_bytes   = h->max_bytes;
     out->used_pct = blackbox__used_pct(h);
     out->uptime_ms = h->uptime_ms;
+    out->adopted = h->adopted;
+    out->adopted_bytes = h->adopted_bytes;
     return true;
 }
 
@@ -875,8 +896,20 @@ int blackbox_status_str(const blackbox_status_t *st, uint32_t flags, char *buf, 
         BLACKBOX__APPEND(" enabled=%d persist=%s filter=%s(%u)", st->enabled ? 1 : 0, blackbox__persist_name(st->persist), blackbox__filter_name(st->filter_mode), (unsigned)st->filter_count);
     if (flags & BLACKBOX_STATUS_COUNTS)
         BLACKBOX__APPEND(" count=%u dropped=%u filtered=%u inserted=%u flushes=%u corruptions=%u", (unsigned)st->count, (unsigned)st->dropped, (unsigned)st->filtered, (unsigned)st->inserted, (unsigned)st->flushes, (unsigned)st->corruptions);
-    if (flags & BLACKBOX_STATUS_STORAGE)
+    if (flags & BLACKBOX_STATUS_STORAGE) {
         BLACKBOX__APPEND(" bytes=%u/%u(%u%%) bound=%urec/%ub", (unsigned)st->bytes, (unsigned)st->pool_sz, (unsigned)st->used_pct, (unsigned)st->max_records, (unsigned)st->max_bytes);
+        /* IT BELONGS TO THE STORAGE GROUP, which is why this arm grew braces: what init found in
+           the pool is a fact about the store, so a caller asking for storage gets it and a caller
+           asking for counts does not. The first draft sat OUTSIDE this `if` while indented as
+           though inside it -- unguarded, and printing on every caller --
+           and -Wmisleading-indentation is what said so.
+           ONLY WHEN THERE IS SOMETHING TO SAY: a cold boot adopts nothing, and printing
+           `adopted=0` on every line would bury the one reading that matters -- the one after a
+           crash -- among identical zeros. An absent field is the ordinary case; a present one is
+           news. */
+        if (st->adopted || st->adopted_bytes)
+            BLACKBOX__APPEND(" adopted=%urec/%ub", (unsigned)st->adopted, (unsigned)st->adopted_bytes);
+    }
     if (flags & BLACKBOX_STATUS_TIMING)
         BLACKBOX__APPEND(" uptime=%ums", (unsigned)st->uptime_ms);
 #undef BLACKBOX__APPEND
