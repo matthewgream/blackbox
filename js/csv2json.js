@@ -28,9 +28,6 @@ function isNumericType(t) {
     return /^(u?int(8|16|32|64)?_t|u?int|short|long|float|double|size_t|bool)$/.test(t);
 }
 
-// An identifier spelled in hex by the record itself (`0xF1B`): the value says so, so the schema
-// need not. Kept verbatim, because the spelling is the point — it is how every log line and MQTT
-// topic names the same thing, and converting it to 3867 is what made a dump incomparable by eye.
 function isHexSpelled(v) {
     return typeof v === 'string' && /^0[xX][0-9a-fA-F]+$/.test(v);
 }
@@ -76,7 +73,8 @@ function csvLineToJson(line, schema) {
     for (let i = 0; i < fields.length; i++) {
         const v = cols[2 + i];
         if (v === undefined) break;
-        obj[fields[i].name] = fields[i].numeric && !isHexSpelled(v) ? Number(v) : v;
+        obj[fields[i].name] =
+            fields[i].numeric && !isHexSpelled(v) ? (v.trim() === '' ? null : Number(v)) : v;
     }
     return obj;
 }

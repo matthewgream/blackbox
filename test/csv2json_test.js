@@ -46,6 +46,18 @@ eq(frx[1].station, '0x001', 'including the value that reads the same in either b
 eq(frx[0].sequence, 4660, 'while the field beside it, of the SAME C type, is still a number: the value says which is which, so no per-field annotation is needed');
 eq(Number(frx[0].station), 3867, 'and a consumer that wants the number still has one, for free');
 
+// AN ABSENT NUMBER IS `null`, AND A PRESENT ZERO IS STILL 0 (I.29). The fixture has carried the
+// absent case since it was written -- `FRX,1003:91,0x001,4661,,22`, an unmeasured rssi -- and no
+// assertion had ever looked at that column, which is exactly how `Number('') === 0` survived here
+// for as long as it did. The two assertions below have to BOTH hold: a fix that turns absences into
+// null and also turns real zeros into null has replaced one silent lie with another.
+eq(frx[1].rssi, null, 'AN UNMEASURED RSSI IS null, NOT 0: the C decoders take the caller\'s own absent value, and 0 dBm is not merely a wrong reading, it is the strongest signal physically possible');
+eq(frx[0].rssi, -83, 'while the reading beside it still decodes, sign and all');
+eq(csvToJson('FRX,1:1,0x001,1,0,22\n', schema)[0].rssi, 0, 'AND A ZERO THAT IS REALLY THERE IS STILL 0 -- the twin of the case above, and the one a careless fix breaks');
+eq(csvToJson('FRX,1:1,0x001,1,   ,22\n', schema)[0].rssi, null, 'all-whitespace counts as absent too, because Number(\' \') is 0 as well');
+eq(JSON.parse(JSON.stringify(csvToJson('FRX,1:1,0x001,1,,22\n', schema)[0])).rssi, null, 'and it survives a JSON round trip as null rather than becoming 0 somewhere downstream');
+eq(csvToJson('ZZZ,1:2,,8\n', schema)[0]._cols, ['', '8'], 'an unknown tag is untouched by this: its raw columns keep the empty string, because nothing claimed the column was a number');
+
 // The predicate itself, at its edges: a bare hex word is NOT this (it would make every id a string).
 eq([isHexSpelled('0xF1B'), isHexSpelled('0X1b'), isHexSpelled('0x0')], [true, true, true], 'a 0x-prefixed word is a spelled identifier');
 eq([isHexSpelled('F1B'), isHexSpelled('3867'), isHexSpelled('0x'), isHexSpelled('0xZZ'), isHexSpelled('')], [false, false, false, false, false], 'a bare word, a decimal, and a malformed prefix are not');
