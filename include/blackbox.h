@@ -326,6 +326,45 @@ static void blackbox__flash_recover(blackbox_handle_t *h) {
 }
 
 /* Append one framed record; on sector advance, evict the sector being reused (adjust count/bytes). */
+/* DROP WHOLE OLDEST SECTORS UNTIL THE RECORD CAP IS MET.
+ *
+ * The flash log already evicts a sector when the write head catches the oldest one, but that is
+ * expiry by PARTITION size and it was the only bound this backend had: `max_records` was accepted
+ * from config, reported in `bb stat` as `bound=`, and then ignored here. A cap lets a build or an
+ * operator bound the store far below the partition, which matters because a diagnostics dump's
+ * airtime is proportional to the record count -- and on a shared radio that airtime is an outage
+ * for every other node, not just a long wait for this one.
+ *
+ * SECTOR GRANULARITY, DELIBERATELY. A sector is the smallest unit NOR can erase, so the count
+ * settles BELOW the cap rather than exactly on it, and a cap smaller than one sector's worth of
+ * records keeps one sector. Exact-to-the-record would mean rewriting a sector to drop its head:
+ * an erase cycle per record, to buy a precision a flight recorder has no use for.
+ *
+ * AND IT ERASES, which a first version of this did not -- it advanced `oldest_sec` and left the
+ * sector intact, reasoning that readers start at the oldest and the head would erase it on arrival
+ * anyway. That reasoning was wrong, and the host test caught it: the WRAP path also discounts a
+ * sector's records when it advances over it, so a sector left holding records that this function
+ * had already subtracted got subtracted a SECOND time when the head reached it, and `count` walked
+ * away from the truth. Sectors behind `oldest_sec` must be erased because the accounting says they
+ * are empty. The cycle is spent either way; only the timing moves.
+ *
+ * THE WRITE SECTOR IS NEVER EVICTED, which also terminates the loop: each pass advances
+ * `oldest_sec` one sector towards `wsec`, so it either meets the cap or runs out of sectors. */
+static void blackbox__flash_cap(blackbox_handle_t *h) {
+    blackbox_flash_be_t *be = (blackbox_flash_be_t *)h->be;
+    if (!be || !h->max_records)
+        return;
+    const uint32_t wsec = (be->w_off - 1u) / BLACKBOX_FLASH_SECTOR;
+    while (h->count > h->max_records && be->oldest_sec != wsec) {
+        uint32_t eb = 0;
+        const uint32_t er = blackbox__flash_sec_records(be->part, be->oldest_sec * BLACKBOX_FLASH_SECTOR, &eb, NULL);
+        h->count = (h->count > er) ? h->count - er : 0;
+        h->stored_bytes = (h->stored_bytes > eb) ? h->stored_bytes - eb : 0;
+        (void)esp_partition_erase_range(be->part, be->oldest_sec * BLACKBOX_FLASH_SECTOR, BLACKBOX_FLASH_SECTOR);
+        be->oldest_sec = (be->oldest_sec + 1u) % be->nsec;
+    }
+}
+
 static int blackbox__flash_append(blackbox_handle_t *h, const char *payload, uint16_t len) {
     blackbox_flash_be_t *be = (blackbox_flash_be_t *)h->be;
     const uint32_t rec = 2u + (uint32_t)len;
@@ -354,6 +393,7 @@ static int blackbox__flash_append(blackbox_handle_t *h, const char *payload, uin
     if (len && esp_partition_write(be->part, be->w_off + 2u, payload, len) != ESP_OK) return -1;
     be->w_off += rec;
     be->has_data = true;
+    blackbox__flash_cap(h); /* the record cap, applied as the log grows rather than only at wrap */
     return 0;
 }
 #endif /* BLACKBOX_PERSIST_ESP_FLASH */
@@ -742,6 +782,27 @@ void blackbox_expire(blackbox_handle_t *h) {
     blackbox__enforce_bound(h);     /* NONE: evict oldest to fit max_records / max_bytes */
 #endif
 }
+
+/* THERE IS DELIBERATELY NO "HOLD THE CAP OFF WHILE A WALK IS IN FLIGHT" HERE, and the reasoning is
+ * worth keeping because one was built and then removed (2026-12-08).
+ *
+ * THE HAZARD IS REAL BUT CONDITIONAL. A walk starts at the OLDEST record and the cap evicts the
+ * oldest, so if the owner writes faster than it reads -- a diagnostics dump records itself, so it
+ * does write -- eviction can overtake the cursor. The walk's own termination test ("the next sector
+ * is the oldest sector, so I have been all the way round") is then satisfied by an evicted cursor,
+ * and the reader is told the walk ended normally. test_blackbox_flash.c constructs exactly that.
+ *
+ * BUT IT NEEDS WRITING TO OUTPACE READING, and on the node this backend was written for it does
+ * not: measured, a dump reads about 4 records per frame and writes about 2.3, so the cursor gains
+ * on the eviction point and finishes. A hold would have prevented a truncation that was never
+ * observed, at the price of suspending the bound for the LENGTH of the walk -- measured at 45
+ * minutes for 4000 records, during which the store grew 42% past its ceiling. A cap that switches
+ * itself off for the one operation it exists to bound is not much of a cap.
+ *
+ * SO THE OWNER REPORTS IT INSTEAD OF THIS LAYER PREVENTING IT: a short walk is distinguishable from
+ * a spent one, and iotdata's node layer says "short: the store lost records while it was read"
+ * rather than reporting a clean end. If the read/write ratio ever inverts, that message is the
+ * signal, and a bound hold (grow to cap x N, then let the cap win) is the shape to reach for. */
 
 void blackbox_bound(blackbox_handle_t *h, uint32_t max_records, uint32_t max_bytes) {
     if (!h) return;

@@ -106,6 +106,85 @@ int main(void) {
     blackbox_clear(&h2);
     blackbox_status(&h2, &st);
     assert(st.count == 0 && st.corruptions == 0);
+
+    /* THE RECORD CAP, AND THE ONE THING IT MUST NOT DO (2026-12-08).
+     *
+     * `max_records` reached this backend from config, was printed in the owner's status line as
+     * `bound=`, and was then ignored: the only bound here was the PARTITION, which on the project
+     * that uses it meant 15000 records and climbing. The cap drops whole oldest SECTORS, so the
+     * count settles BELOW the cap rather than exactly on it -- a sector is the smallest unit NOR
+     * can erase, and trimming to the record would cost an erase cycle per record. */
+    /* THE RECORD CAP, AND THE ONE THING IT MUST NOT DO (2026-12-08).
+     *
+     * `max_records` reached this backend from config, was printed in the owner's status line as
+     * `bound=`, and was then ignored: the only bound here was the PARTITION, which on the project
+     * that uses it meant 15000 records and climbing.
+     *
+     * SELF-CALIBRATING, because every figure below depends on how many records fit a sector, and
+     * that depends on the record's width -- which grows with the index in its own payload. A cap
+     * guessed from one record's length came out at the whole partition and made this test assert
+     * nonsense. So: fill it unbounded first, see what the partition actually holds, and size the
+     * cap from THAT. */
+    uint32_t partition_records = 0;
+    { blackbox_bound(&h2, 0u, 0u);
+      for (int i = 0; i < 4000; i++) { evt_t e = { (uint8_t)i, (uint16_t)i }; assert(blackbox_insert(&h2, &cfg_evt, &e) == 0); assert(blackbox_flush(&h2) == 0); }
+      blackbox_status(&h2, &st);
+      partition_records = st.count; }
+    assert(partition_records > 8u);
+    /* HALF, so the cap sits comfortably ABOVE one sector's worth -- the normal regime. A cap
+       BELOW one sector is legal and documented (it keeps one sector) but it makes every figure here
+       degenerate: an earlier version of this test "trimmed to 1 record" and called that a pass. */
+    const uint32_t cap = partition_records / 2u;
+
+    blackbox_bound(&h2, cap, 0u);
+    for (uint32_t i = 0; i < partition_records; i++) { evt_t e = { (uint8_t)i, (uint16_t)i }; assert(blackbox_insert(&h2, &cfg_evt, &e) == 0); assert(blackbox_flush(&h2) == 0); }
+    blackbox_status(&h2, &st);
+    assert(st.count > 0u);                         /* it did not empty the store */
+    assert(st.count < partition_records);          /* and it bounds BELOW what the partition holds */
+    assert(st.max_records == cap);                 /* and it is reported, as it always was */
+    printf("  esp-flash cap ok (%u records under a cap of %u; the partition holds %u)\n", (unsigned)st.count, (unsigned)cap, (unsigned)partition_records);
+
+    /* AND THE COUNT STILL MEANS WHAT IT SAYS. The wrap path has always kept `count` equal to what a
+       walk can actually read (the wrap case above asserts exactly that), so a cap that evicts by a
+       different route has to preserve the same invariant -- otherwise `bb stat` reports a store
+       that is not there, and every consumer of the count is reading fiction. */
+    { size_t cur = 0; char line[BLACKBOX_LINE_MAX]; uint32_t k = 0;
+      while (blackbox_pull(&h2, &cur, line, sizeof line) > 0) k++;
+      assert(k == st.count); }
+    printf("  esp-flash cap keeps count == readable\n");
+
+    /* AND THE TRUNCATION HAZARD THE CAP CREATES, PINNED AS A KNOWN CONDITIONAL RISK rather than as
+     * a bug: there is no guard against it in the library, deliberately (see the note beside
+     * blackbox_bound). A walk starts at the OLDEST record and the cap evicts the oldest, so an
+     * owner that writes faster than it reads can have eviction overtake its own cursor -- and the
+     * walk's termination test ("the next sector is the oldest, so I have been round") is satisfied
+     * by an evicted cursor, so it looks like a clean end.
+     *
+     * THIS ASSERTS THE SHAPE OF THE RISK, NOT A GUARD: writing hard under a walk makes it end
+     * early, and that is the documented consequence of choosing a cap. An owner who cares must
+     * notice the walk was SHORT -- fewer records than the store held -- which is what iotdata's
+     * node layer reports ("short: the store lost records while it was read"). If this assertion
+     * ever starts failing because the walk completes, the library has grown a guard and this
+     * comment is what should be re-read.
+     *
+     * The reason it is not guarded: measured on the node this backend was written for, a dump reads
+     * ~4 records a frame and writes ~2.3, so the cursor gains and finishes. A hold would suspend
+     * the bound for the length of the walk -- 45 minutes for 4000 records, during which the store
+     * grew 42% past its ceiling -- to prevent something that was never observed. */
+    { const uint32_t at_cap = st.count;
+      size_t cur = 0; char line[BLACKBOX_LINE_MAX]; uint32_t walked = 0;
+      while (blackbox_pull(&h2, &cur, line, sizeof line) > 0) {
+          walked++;
+          /* write HARD under the walk: several records per record read, so eviction wins the race */
+          for (int w = 0; w < 4; w++) { evt_t e = { 7u, 7u }; assert(blackbox_insert(&h2, &cfg_evt, &e) == 0); }
+          assert(blackbox_flush(&h2) == 0);
+          if (walked > partition_records * 2u) break;   /* a walk that will not end is a different bug */
+      }
+      assert(walked < at_cap);                          /* the documented consequence, not a guard */
+      printf("  esp-flash cap truncates a walk that writes faster than it reads (%u of %u) -- known, unguarded\n",
+             (unsigned)walked, (unsigned)at_cap);
+    }
+
     blackbox_deinit(&h2);
     printf("  OK\n");
     return 0;
