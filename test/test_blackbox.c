@@ -14,7 +14,9 @@ typedef struct { uint8_t reason; uint16_t bootcount; } evt_t;
 static int enc_evt(const blackbox_struct_config_t *sc, const void *d, char *o, size_t n) {
     (void)sc; const evt_t *e = (const evt_t *)d; return snprintf(o, n, "%u,%u", e->reason, e->bootcount);
 }
-static const blackbox_struct_config_t cfg_evt = { "LC", enc_evt, NULL };
+/* NOT critical: these suites stage records and flush them deliberately, which is the whole
+   point of the batching and panic cases below -- a critical type would flush on every insert. */
+static const blackbox_struct_config_t cfg_evt = { "LC", enc_evt, NULL, false };
 
 int main(void) {
     static char pool[512];

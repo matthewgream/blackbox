@@ -18,7 +18,11 @@ typedef struct { uint8_t reason; uint16_t idx; } evt_t;
 static int enc_evt(const blackbox_struct_config_t *sc, const void *d, char *o, size_t n) {
     (void)sc; const evt_t *e = (const evt_t *)d; return snprintf(o, n, "%u,%u", e->reason, e->idx);
 }
-static const blackbox_struct_config_t cfg_evt = { "LC", enc_evt, NULL };
+/* NOT critical: these suites stage records and flush them deliberately, which is the whole
+   point of the batching and panic cases below -- a critical type would flush on every insert. */
+static const blackbox_struct_config_t cfg_evt = { "LC", enc_evt, NULL, false };
+/* The same record, declared CRITICAL: persisted the moment it is made, whatever the policy. */
+static const blackbox_struct_config_t cfg_evt_critical = { "LC", enc_evt, NULL, true };
 
 /* line = "LC,<clock>,<reason>,<idx>" — idx is the field after the 3rd comma (clock holds no comma). */
 static int line_idx(const char *line) {
@@ -184,6 +188,103 @@ int main(void) {
       printf("  esp-flash cap truncates a walk that writes faster than it reads (%u of %u) -- known, unguarded\n",
              (unsigned)walked, (unsigned)at_cap);
     }
+
+    /* DOES A FLASH-BACKED STORE RECOVER THE POOL A PANIC LEFT BEHIND? (iotdata I.12, the open
+     * question with the most consequence, filed 2026-12-04 and left unanswered because answering it
+     * was thought to need a deliberate-panic firmware.) IT DOES NOT: the distinction a panic turns
+     * on is testable right here, and it had been missed because the recovery case above simulates
+     * the WRONG event.
+     *
+     * THE RECOVERY TEST ABOVE memsets the pool, which is a POWER CYCLE -- RAM gone. A PANIC is the
+     * opposite: the pool is `RTC_NOINIT_ATTR`, the CPU resets, and RTC RAM SURVIVES with its guard
+     * canaries intact and its unflushed records still in it. Nothing had ever exercised that, so
+     * "the count came back as only the FLUSHED records" was read as the flash backend re-deriving
+     * its state and discarding the pool.
+     *
+     * WHY IT MATTERS: BLACKBOX_FLUSH_BATCH_TIME is 60s on the node whose store is meant to be the
+     * durable one, so up to a minute of records live only in the pool -- including the records
+     * describing the panic, which is the entire point of the subject. No shutdown handler helps;
+     * nothing runs on a panic, by design. */
+    blackbox_clear(&h2);
+    blackbox_bound(&h2, 0u, 0u);                            /* the cap is a separate question */
+    for (int i = 0; i < 6; i++) { evt_t e = { (uint8_t)i, (uint16_t)i }; assert(blackbox_insert(&h2, &cfg_evt, &e) == 0); }
+    assert(blackbox_flush(&h2) == 0);                       /* six records are DURABLE in flash */
+    for (int i = 6; i < 10; i++) { evt_t e = { (uint8_t)i, (uint16_t)i }; assert(blackbox_insert(&h2, &cfg_evt, &e) == 0); }
+    /* four more staged and NOT flushed -- this is the 60-second window a panic would land in */
+    blackbox_status(&h2, &st);
+    assert(st.count == 10);
+    blackbox_deinit(&h2);                                   /* the handle goes; the POOL DOES NOT */
+
+    blackbox_handle_t h3;
+    assert(blackbox_init(&h3, &cfg) == 0);                  /* == the reboot a panic causes */
+    blackbox_status(&h3, &st);
+    assert(st.count == 10);                                 /* I.12 ANSWERED: the pool IS adopted */
+    { size_t cur = 0; char line[BLACKBOX_LINE_MAX]; int k = 0, last = -1, prev = -1;
+      while (blackbox_pull(&h3, &cur, line, sizeof line) > 0) {
+          const int ix = line_idx(line);
+          if (prev >= 0) assert(ix == prev + 1);            /* and in order, the staged four last */
+          prev = ix; last = ix; k++;
+      }
+      assert(k == 10);                                      /* and READABLE, not merely counted */
+      assert(last == 9); }                                  /* the unflushed records are all there */
+    printf("  esp-flash recovers an INTACT pool across a panic reset (10 records: 6 flushed + 4 staged)\n");
+
+    /* AND THE OTHER HALF OF THE ANSWER, which the entry conflates into one risk: a BROWNOUT is not a
+     * panic. RTC RAM does not survive losing the rail, so the pool comes back as garbage, its
+     * canaries do not match, and init starts fresh -- the staged records are genuinely gone and no
+     * adoption can conjure them back. Only write-through would change that. */
+    for (int i = 10; i < 14; i++) { evt_t e = { (uint8_t)i, (uint16_t)i }; assert(blackbox_insert(&h3, &cfg_evt, &e) == 0); }
+    blackbox_deinit(&h3);
+    memset(pool, 0, sizeof pool);                           /* the rail went: RTC RAM is gone */
+    blackbox_handle_t h4;
+    assert(blackbox_init(&h4, &cfg) == 0);
+    blackbox_status(&h4, &st);
+    assert(st.count == 10);                                 /* the four staged are lost, as they must be */
+    printf("  esp-flash loses a staged pool across a BROWNOUT (10 of 14) -- not recoverable, by physics\n");
+    blackbox_deinit(&h4);
+
+    /* AND THE ANSWER TO THE BROWNOUT HALF (I.12, Matt's call 2026-12-08): a type declared CRITICAL
+     * is persisted the moment it is made, so the records that explain a failure do not live in a
+     * staged window the failure itself destroys. Ordinary types keep the batching that makes this
+     * recorder cheap -- a handful of writes per lifetime, not one per record.
+     *
+     * TESTED AS THE BROWNOUT, because that is the only case the flag exists for: a panic already
+     * keeps the staged pool (above), so a critical type changes nothing there.
+     *
+     * FIRST, WHAT IT IS LIKE WITHOUT ONE: stage an ordinary record, lose the rail, and it is gone.
+     * This is the 60 seconds I.12 is about. */
+    blackbox_handle_t h5;
+    assert(blackbox_init(&h5, &cfg) == 0);
+    blackbox_clear(&h5);
+    { evt_t ordinary = { 1u, 1u }; assert(blackbox_insert(&h5, &cfg_evt, &ordinary) == 0); }
+    blackbox_deinit(&h5);
+    memset(pool, 0, sizeof pool);                           /* the rail went: the staged pool is gone */
+    blackbox_handle_t h6;
+    assert(blackbox_init(&h6, &cfg) == 0);
+    blackbox_status(&h6, &st);
+    assert(st.count == 0);                                  /* staged only, so lost -- by physics */
+    printf("  esp-flash: an ordinary staged record does NOT survive a brownout (0 of 1)\n");
+
+    /* AND NOW WITH ONE -- AND THE PROPERTY IS BETTER THAN "the critical record survives".
+     * `blackbox_flush` drains the WHOLE staged pool, so a critical record CHECKPOINTS everything
+     * staged before it. The first expectation written here was `count == 1` (only the critical one)
+     * and the code returned 2; the code is right. That makes a critical type a useful place to put
+     * a record that MARKS an event rather than merely describes one: everything the node had to say
+     * up to that moment becomes durable with it. */
+    blackbox_clear(&h6);
+    { evt_t ordinary = { 1u, 1u }; assert(blackbox_insert(&h6, &cfg_evt, &ordinary) == 0); }
+    { evt_t crit = { 2u, 2u }; assert(blackbox_insert(&h6, &cfg_evt_critical, &crit) == 0); }
+    blackbox_deinit(&h6);
+    memset(pool, 0, sizeof pool);                           /* the same brownout */
+    blackbox_handle_t h7;
+    assert(blackbox_init(&h7, &cfg) == 0);
+    blackbox_status(&h7, &st);
+    assert(st.count == 2);                                  /* BOTH: the critical insert carried the pool with it */
+    { size_t cur = 0; char line[BLACKBOX_LINE_MAX]; int k = 0, first = -1, last = -1;
+      while (blackbox_pull(&h7, &cur, line, sizeof line) > 0) { const int ix = line_idx(line); if (first < 0) first = ix; last = ix; k++; }
+      assert(k == 2 && first == 1 && last == 2); }          /* in order, the ordinary one first */
+    printf("  esp-flash: a CRITICAL record survives a brownout AND checkpoints what was staged (2 of 2)\n");
+    blackbox_deinit(&h7);
 
     blackbox_deinit(&h2);
     printf("  OK\n");

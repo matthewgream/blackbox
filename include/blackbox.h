@@ -79,6 +79,24 @@ typedef struct blackbox_struct_config {
     const char *tag;                                                                  /* "LC", "MSH", … */
     int (*encode)(const struct blackbox_struct_config *sc, const void *data, char *out, size_t outlen);
     int (*decode)(const struct blackbox_struct_config *sc, const char *in, size_t inlen, void *data);
+    /* PERSIST THIS TYPE THE MOMENT IT IS MADE, whatever the handle's flush policy says.
+     *
+     * WHY A TYPE AND NOT A CALL: the records worth this are the ones describing an event that may
+     * be about to take the node down, and the caller writing one is in no position to remember a
+     * different function. Declared once beside the tag, it cannot be forgotten at a call site --
+     * which is the same reason the filter keys on tags rather than on callers.
+     *
+     * WHAT IT BUYS (iotdata I.12): a batching policy stages records in RAM -- 60s of them on the
+     * node whose store is meant to be the durable one. A PANIC keeps them, because the pool is
+     * RTC_NOINIT and init adopts it with its canaries intact (proved in test_blackbox_flash.c). A
+     * BROWNOUT does not: the rail goes, RTC RAM with it, and the staged window is gone including
+     * the records explaining why. No adoption can fix that and no shutdown handler runs. Writing
+     * the few types that matter straight through is the only thing that can, and it costs a flash
+     * write per occurrence rather than per record.
+     *
+     * SO USE IT SPARINGLY. A type marked critical gives up the batching that makes this recorder
+     * cheap; mark the ones that explain a failure, not the ones that describe ordinary work. */
+    bool critical;
 } blackbox_struct_config_t;
 
 /* -------- runtime config + handle ------------------------------------------------------------- */
@@ -591,7 +609,9 @@ int blackbox_insert(blackbox_handle_t *h, const blackbox_struct_config_t *sc, co
     if (blackbox__store_append(h, line, (size_t)ln) != 0) { h->dropped++; return -1; }
     h->inserted++;
 
-    if (h->cfg->flush == BLACKBOX_FLUSH_WRITE_THROUGH)
+    /* WRITE-THROUGH EITHER BY POLICY OR BY TYPE. The policy is the handle's; the type's `critical`
+       overrides a batching policy for the records that would not survive the wait (I.12). */
+    if (h->cfg->flush == BLACKBOX_FLUSH_WRITE_THROUGH || sc->critical)
         return blackbox_flush(h);
     return 0;
 }
