@@ -270,6 +270,24 @@ void blackbox_deinit(blackbox_handle_t *h);
 
 #if BLACKBOX_PERSIST == BLACKBOX_PERSIST_FILE
 typedef struct { const char *path; } blackbox_file_be_t;
+
+/* What an earlier run has left in the file: whole lines and bytes, as the flash log finds its own (blackbox__flash_recover).
+ *
+ * NOBODY COUNTED THEM UNTIL 2026-12-20, so after a restart `count` was the number of records SINCE, while a walk starts with the
+ * oldest. A reader that bounds its walk by `count`, as iotdata's does, then had as many of the oldest records as there were new
+ * ones, and none of the new ones: a gateway up for two minutes told 18 of its 8370. And the byte bound began again with every
+ * restart, so a process that is restarted often enough never rotated its file at all. */
+static void blackbox__file_recover(blackbox_handle_t *h) {
+    FILE *f = fopen(((const blackbox_file_be_t *)h->be)->path, "r");
+    if (!f) return;                               /* none yet: the first flush makes it */
+    char buf[512];
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) {
+        h->stored_bytes += (uint32_t)n;
+        for (size_t i = 0; i < n; i++)
+            if (buf[i] == '\n') h->count++;
+    }
+    (void)fclose(f);
+}
 #endif
 
 /* -------- ESP_FLASH backend: a circular append-log over a dedicated esp32 flash partition -------
@@ -573,6 +591,7 @@ int blackbox_init(blackbox_handle_t *h, const blackbox_config_t *cfg) {
        there, so the file now appears on the first record actually persisted and not before.
        The cost is that an unwritable path is reported by the first flush rather than by init. */
     h->be = be;
+    blackbox__file_recover(h);                  /* what is in it already counts, like any other record */
 #elif BLACKBOX_PERSIST == BLACKBOX_PERSIST_ESP_FLASH
     blackbox_flash_be_t *fbe = (blackbox_flash_be_t *)calloc(1, sizeof(*fbe));
     if (!fbe) return -1;

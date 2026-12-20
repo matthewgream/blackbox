@@ -168,6 +168,93 @@ int main(void) {
         blackbox_clear(&h);
     }
 
+#if BLACKBOX_PERSIST == 1
+    /* A RECORDER THAT STARTS ON A FILE THAT IS THERE ALREADY, which every restart of a host process is. What the file holds
+     * counts from the start, so a reader that walks as many records as `count` says has all of them, the newest included,
+     * and the byte bound is one on the file and not on what this run adds to it. Each start here has a pool of its own, as a
+     * new process has. */
+    {
+        static char pools[5][512];
+        const char *const path = "/tmp/bb_test_again.csv";
+        remove(path); remove("/tmp/bb_test_again.csv.1");
+        blackbox_config_t c1 = cfg; c1.persist_arg = path; c1.pool = pools[0];
+        blackbox_handle_t r;
+        assert(blackbox_init(&r, &c1) == 0);
+        blackbox_status(&r, &st);
+        assert(st.count == 0 && st.bytes == 0);              /* no file yet, and nothing is made up */
+        { FILE *f = fopen(path, "r"); assert(f == NULL); }   /* nor is one made by looking */
+        for (int i = 0; i < 5; i++) { evt_t e = { (uint8_t)i, (uint16_t)(100 + i) }; assert(blackbox_insert(&r, &cfg_evt, &e) == 0); }
+        assert(blackbox_flush(&r) == 0);
+        blackbox_deinit(&r);
+
+        blackbox_config_t c2 = c1; c2.pool = pools[1];
+        assert(blackbox_init(&r, &c2) == 0);
+        blackbox_status(&r, &st);
+        long size = 0;
+        { FILE *f = fopen(path, "r"); assert(f && fseek(f, 0, SEEK_END) == 0); size = ftell(f); (void)fclose(f); }
+        assert(st.count == 5 && (long)st.bytes == size);     /* the five, and what the file is long */
+        assert(st.inserted == 0 && st.adopted == 0);         /* none of them this run's, and no pool survived */
+        for (int i = 0; i < 2; i++) { evt_t e = { 9, (uint16_t)(200 + i) }; assert(blackbox_insert(&r, &cfg_evt, &e) == 0); }
+        blackbox_status(&r, &st);
+        assert(st.count == 7 && st.inserted == 2);
+        size_t c = 0;
+        char rec[BLACKBOX_LINE_MAX] = "";
+        for (uint32_t i = 0; i < st.count; i++) assert(blackbox_pull(&r, &c, rec, sizeof rec) > 0);
+        assert(strstr(rec, ",9,201") != NULL);               /* as many as it says, and the last is the newest */
+        assert(blackbox_pull(&r, &c, rec, sizeof rec) == 0); /* and there are no more */
+
+        /* STAGED AND NOT YET WRITTEN, in a pool that survives: those count as well, and once */
+        { evt_t e = { 9, 300 }; assert(blackbox_insert(&r, &cfg_evt, &e) == 0); }
+        blackbox_deinit(&r);
+        assert(blackbox_init(&r, &c2) == 0);
+        blackbox_status(&r, &st);
+        assert(st.count == 8 && st.adopted == 1);
+        assert(blackbox_flush(&r) == 0);
+        blackbox_status(&r, &st);
+        assert(st.count == 8);
+        blackbox_deinit(&r);
+
+        /* THE BOUND: eight records of fourteen bytes are there, and the file is full long before this run has written as much */
+        blackbox_config_t c3 = c1; c3.pool = pools[2]; c3.max_bytes = (uint32_t)size + 60u; c3.generations = 1;
+        assert(blackbox_init(&r, &c3) == 0);
+        uint32_t wrote = 0;
+        for (int i = 0; i < 40; i++) {
+            evt_t e = { 8, 400 };
+            assert(blackbox_insert(&r, &cfg_evt, &e) == 0 && blackbox_flush(&r) == 0);
+            FILE *f = fopen("/tmp/bb_test_again.csv.1", "r");
+            if (f) { (void)fclose(f); break; }
+            wrote += 14u;
+        }
+        assert(wrote < c3.max_bytes / 2u);                   /* what was there counted towards it */
+        blackbox_status(&r, &st);
+        assert(st.count == 1 && st.bytes < 20u);             /* and after it, only what is in the new file */
+        blackbox_deinit(&r);
+
+        /* A LINE THAT WAS NEVER FINISHED, as a cut of the power leaves one: no record, until something ends it */
+        { FILE *f = fopen(path, "w"); assert(f); (void)fputs("LC,1:7,1,1\nLC,2:7,2", f); (void)fclose(f); }
+        blackbox_config_t c4 = c1; c4.pool = pools[3];
+        assert(blackbox_init(&r, &c4) == 0);
+        blackbox_status(&r, &st);
+        assert(st.count == 1 && st.bytes == 19u);
+        blackbox_deinit(&r);
+
+        /* AN EMPTY FILE, and one that is longer than the piece it is read in */
+        { FILE *f = fopen(path, "w"); assert(f); (void)fclose(f); }
+        assert(blackbox_init(&r, &c4) == 0);
+        blackbox_status(&r, &st);
+        assert(st.count == 0 && st.bytes == 0);
+        blackbox_deinit(&r);
+        { FILE *f = fopen(path, "w"); assert(f); for (int i = 0; i < 1000; i++) (void)fprintf(f, "LC,%d:7,1,1\n", i); (void)fclose(f); }
+        blackbox_config_t c5 = c1; c5.pool = pools[4];
+        assert(blackbox_init(&r, &c5) == 0);
+        blackbox_status(&r, &st);
+        assert(st.count == 1000);
+        blackbox_deinit(&r);
+        remove(path); remove("/tmp/bb_test_again.csv.1");
+        printf("  started again ok (what the file holds is counted, walked to the newest, and bounded)\n");
+    }
+#endif
+
     /* default (enabled=false) must record nothing */
     blackbox_config_t cfg2 = cfg; cfg2.enabled = false;
     blackbox_handle_t h2;

@@ -96,7 +96,8 @@ to cut erase cycles, and **bound** to cap the footprint.
 ## Backends
 - **NONE** — the RAM pool *is* the store (a ring; oldest evicted when full). On esp32 the pool can be
   an `RTC_NOINIT` buffer, so records survive deep sleep; dumped over USB. No flash wear.
-- **FILE** — pool stages, `flush` appends to a file (host).
+- **FILE** — pool stages, `flush` appends to a file (host). What an earlier run left in the file is counted at
+  `init`, so `count`, and the byte bound, are about the file and not about this run.
 - **ESP_FLASH** — circular append-log in a dedicated esp32 flash partition (`esp_partition`). Records
   are `[u16 len][payload]` packed into 4 KB sectors headed by `{magic, seq}`; the log wraps and erases
   the next sector as it goes, so expiry-by-size is free. Boot recovery scans sector seqs to find the
