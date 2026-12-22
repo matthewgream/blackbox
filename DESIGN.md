@@ -331,9 +331,17 @@ Then: add more record types per device — the shared **lifecycle** record is th
   4→uint32) and packed into that integer, so `blackbox_filter_mode/add/remove/clear` do include/exclude
   by integer compare (not strcmp). Status reports mode, list size, and a `filtered` count.
 - **Bounding (implemented, runtime):** `max_records` + `max_bytes` in the config (initial) and
-  `blackbox_bound(h, records, bytes)` at run time. NONE evicts the oldest to fit; FILE past `max_bytes`
-  rotates generationally — `cfg.generations` backups `<path>.1 .. .N` (oldest dropped), or 0 = overwrite
-  (no backup). Footprint ~(N+1)×max_bytes. 0 on a bound axis = unbounded. Essential on a flash
+  `blackbox_bound(h, records, bytes)` at run time, applied when it is set. NONE evicts the oldest to
+  fit; ESP_FLASH erases whole oldest sectors until both are met (settling below a bound, never above:
+  the byte bound since 2026-12-22, when the flash byte count also began counting each line's newline as
+  the append side always had); FILE drops whole oldest FILES (since 2026-12-22, iotdata I.88 (6)) — the
+  store is the active file and `cfg.generations` behind it, `<path>.1 .. .N`, every one read by a walk; a
+  bound is cut into N+1 pieces, the active file turned over before the write that would pass its piece, and
+  the oldest dropped when a turn finds no room or a bound is passed (both bounds; 0 generations = one piece,
+  the file emptied first). Settles between N/(N+1) of a bound and the bound. Cursors are logical: the bytes
+  let go since init, then a place in the files together, so one whose file went goes on from the oldest.
+  Until then FILE applied max_bytes alone and the files behind were backups no walk read, so each turn left
+  the store all but empty. 0 on a bound axis = unbounded. Essential on a flash
   filesystem (batch + bound = less wear, capped footprint).
 - **Status** (`blackbox_status_t` + `blackbox_status_str(st, flags, buf, n)`): enabled, persist,
   filters, count/dropped/inserted/flushes/corruptions, bytes/used%/pool_sz, uptime. Renders selectively

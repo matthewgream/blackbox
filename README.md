@@ -82,14 +82,24 @@ blackbox_filter_add(&h, "MSH");                       /* exclude: skip MSH recor
 
 ## Bounding (size / count)
 Bound the store at **runtime** — initial value from the config, changeable any time via
-`blackbox_bound` — on both backends:
+`blackbox_bound`, and applied when it is changed:
 ```c
-blackbox_bound(&h, 1000, 0);      /* keep ≤ 1000 records (NONE evicts the oldest)        */
-blackbox_bound(&h, 0, 65536);     /* cap the file at 64 KB — rotates active → <path>.old  */
+blackbox_bound(&h, 1000, 0);      /* keep ≤ 1000 records: the oldest go first             */
+blackbox_bound(&h, 0, 65536);     /* keep ≤ 64 KB (FILE: the active file and those behind) */
 ```
-`NONE` evicts the oldest record when over `max_records`/`max_bytes`. `FILE`, past `max_bytes`, rotates
-**generationally**: `cfg.generations` backups `<path>.1 … <path>.N` (shift down, oldest dropped) — or
-`0` = overwrite the active file with no backup. Footprint is bounded at ~(N+1)×`max_bytes`. `0` on a
+Both bounds mean the same on every backend: the newest records, at most so many and at most so many
+bytes, the oldest going first, in the unit the medium can drop. `NONE` evicts the oldest **record**
+(exact). `ESP_FLASH` erases the oldest **sector** (4 KB, the least NOR can erase), so the store settles
+*below* a bound and never above it — both bounds since 2026-12-22, the record bound since 2026-12-08;
+the partition is only the most it *can* hold. A byte is a byte of the line as written, its newline
+included, on every backend. `FILE` drops the oldest **file** (since 2026-12-22, iotdata I.88 (6)): the
+store is the active file and `cfg.generations` files behind it, `<path>.1 … <path>.N` (`.N` the oldest),
+and **every one of them is read** — a walk goes through them all, oldest first, so a turn loses nothing.
+A bound is cut into N+1 pieces: the active file is turned over before the write that would pass its
+piece, and the oldest file goes when a turn finds no room or a bound is passed. So the store settles
+between N/(N+1) of a bound and the bound, and never above it. `0` generations is one piece: the active
+file is emptied before the write that would pass a bound, as it always was. A cursor is a place in all
+of them together, and one whose file has gone goes on from the oldest there is. `0` on a
 bound axis = unbounded. On a flash filesystem this matters twice over: **batch** (don't write-through)
 to cut erase cycles, and **bound** to cap the footprint.
 

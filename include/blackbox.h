@@ -114,13 +114,16 @@ typedef struct {
     size_t   pool_sz;
     blackbox_flush_t flush;
     uint32_t flush_ms;              /* for BATCH_TIME                                             */
-    /* Bound the store (initial values; change at run time with blackbox_bound()). Applied to BOTH
-     * backends: NONE evicts the oldest record; FILE rotates (active → .old) when the file would
-     * exceed max_bytes. 0 = unbounded on that axis. */
-    uint32_t max_records;           /* cap on records kept (NONE ring)                            */
-    uint32_t max_bytes;             /* cap on stored bytes (NONE) / active-file size (FILE)       */
-    uint8_t  generations;           /* FILE at max_bytes: keep this many rotated <path>.N backups  */
-                                    /* (0 = overwrite/no backup; N = <path>.1 .. .N, oldest dropped)*/
+    /* Bound the store (initial values; change at run time with blackbox_bound()). 0 = unbounded on
+     * that axis. Both bounds mean the same on every backend -- the newest records, at most so many
+     * and at most so many bytes, the oldest going first -- in the unit its medium can drop: NONE the
+     * record (exact), ESP_FLASH the sector, FILE the file (both, on both, since 2026-12-22): so a
+     * store settles below a bound and never above it. A byte is a byte of the line as it is written,
+     * its newline included, on every backend. */
+    uint32_t max_records;           /* cap on records kept                                        */
+    uint32_t max_bytes;             /* cap on bytes kept, every record together                   */
+    uint8_t  generations;           /* FILE: files kept behind the active one, <path>.1 .. .N; a   */
+                                    /* bound is cut into N + 1 pieces (0: one, the file emptied)   */
     const char *persist_arg;        /* FILE: path · ESP_FLASH: partition label · else NULL        */
     bool     enabled;               /* initial gate; toggle at run time via blackbox_enable()     */
 } blackbox_config_t;
@@ -256,7 +259,8 @@ void blackbox_deinit(blackbox_handle_t *h);
  * The store is the caller's pool holding newline-terminated CSV lines back to back:
  *   PERSIST_NONE : the pool IS the store — a ring; inserts evict the oldest line when full.
  *   PERSIST_FILE : the pool STAGES lines; flush() appends them to a file and empties the pool.
- * pull()'s cursor is a byte offset (into the pool for NONE, into the file for FILE).
+ * pull()'s cursor is a byte offset: into the pool for NONE, into the log for ESP_FLASH, and for FILE a place in the
+ * store as a whole, its files together (see the FILE store's note).
  * ================================================================================================== */
 #ifdef BLACKBOX_IMPLEMENTATION
 
@@ -269,24 +273,138 @@ void blackbox_deinit(blackbox_handle_t *h);
 #endif
 
 #if BLACKBOX_PERSIST == BLACKBOX_PERSIST_FILE
-typedef struct { const char *path; } blackbox_file_be_t;
+/* THE FILE STORE IS PIECES, AS THE FLASH LOG IS SECTORS (2026-12-22, iotdata I.88 (6)). The active file holds the newest
+ * records, and <path>.1 .. <path>.N the older ones, N = `generations`, the highest the oldest. All of them are the store: a
+ * walk reads them oldest first, and `count` and the bytes are every file's together.
+ *
+ * A BOUND IS CUT INTO N + 1 PIECES, and the active file is turned over -- to .1, each behind it one further back -- before
+ * the write that would take it past its share, as the flash log leaves a sector before a record that would not fit it. So
+ * no file is longer than its share; the oldest goes when a turn finds no room behind it, or while a bound is passed; and the
+ * store settles between N/(N+1) of a bound and the bound. N of 0 is one piece: the file is emptied before the write that
+ * would take it past a bound, which is the overwrite it always was.
+ *
+ * UNTIL 2026-12-22 THE FILES BEHIND IT WERE BACKUPS, outside the store: a walk read the active file alone, so a turn left the
+ * store nearly empty -- a cliff, where every other store loses its oldest records -- and `max_records` was not applied at
+ * all. Matt: "it should be consistent that MAX_RECORDS and MAX_BYTES do the same thing for all three storage types".
+ *
+ * A PLACE IS IN THE STORE AS A WHOLE, not in a file: the bytes before it since this start, counted from `base`, which grows
+ * by what the oldest file held as it goes. So a place survives a turn (the bytes change file, not place), and a place
+ * whose file has gone goes on from the oldest there is -- what was next after it. 0 begins at the oldest, on every store.
+ *
+ * A FILE BEYOND <path>.N -- left by a start with more generations -- is not the store, and nothing reads or removes it. */
+typedef struct {
+    const char *path;   /* the active file; <path>.g behind it                                   */
+    char *na, *nb;      /* two names of <path>.g at once, for a rename                            */
+    size_t name_sz;
+    unsigned gens;      /* files behind the active one: cfg->generations, as it was at init       */
+    uint32_t *size;     /* bytes in each file, [0] the active one: gens + 1 of them               */
+    uint32_t *records;  /* and its whole records, which the file takes with it when it goes       */
+    size_t base;        /* the place of the oldest byte: every byte the store has let go since init */
+} blackbox_file_be_t;
 
-/* What an earlier run has left in the file: whole lines and bytes, as the flash log finds its own (blackbox__flash_recover).
+static const char *blackbox__file_name(const blackbox_file_be_t *be, const unsigned g, char *const buf) {
+    if (g == 0u) return be->path;
+    (void)snprintf(buf, be->name_sz, "%s.%u", be->path, g);
+    return buf;
+}
+
+/* What an earlier run has left in a file: whole lines and bytes, as the flash log finds its own (blackbox__flash_recover);
+ * -1 where there is no such file.
  *
  * NOBODY COUNTED THEM UNTIL 2026-12-20, so after a restart `count` was the number of records SINCE, while a walk starts with the
  * oldest. A reader that bounds its walk by `count`, as iotdata's does, then had as many of the oldest records as there were new
  * ones, and none of the new ones: a gateway up for two minutes told 18 of its 8370. And the byte bound began again with every
  * restart, so a process that is restarted often enough never rotated its file at all. */
-static void blackbox__file_recover(blackbox_handle_t *h) {
-    FILE *f = fopen(((const blackbox_file_be_t *)h->be)->path, "r");
-    if (!f) return;                               /* none yet: the first flush makes it */
+static int blackbox__file_scan(const char *const name, uint32_t *const records, uint32_t *const bytes) {
+    FILE *f = fopen(name, "r");
+    if (!f) return -1;                            /* none yet: the first flush makes the active one */
     char buf[512];
+    uint32_t r = 0, b = 0;
     for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) {
-        h->stored_bytes += (uint32_t)n;
+        b += (uint32_t)n;
         for (size_t i = 0; i < n; i++)
-            if (buf[i] == '\n') h->count++;
+            if (buf[i] == '\n') r++;
     }
     (void)fclose(f);
+    *records = r;
+    *bytes = b;
+    return 0;
+}
+
+static void blackbox__file_recover(blackbox_handle_t *h) {
+    blackbox_file_be_t *be = (blackbox_file_be_t *)h->be;
+    for (unsigned g = 0; g <= be->gens; g++)
+        if (blackbox__file_scan(blackbox__file_name(be, g, be->na), &be->records[g], &be->size[g]) == 0) {
+            h->count += be->records[g];
+            h->stored_bytes += be->size[g];
+        }
+}
+
+/* A file's share of a bound: the bound in gens + 1 pieces, and at least one of whatever it counts. */
+static uint32_t blackbox__file_share(const uint32_t bound, const unsigned gens) {
+    const uint32_t s = bound / (uint32_t)(gens + 1u);
+    return s ? s : 1u;
+}
+
+/* Would a write of so many lines and bytes take the active file past its share of either bound? */
+static bool blackbox__file_full(const blackbox_handle_t *h, const uint32_t lines, const size_t bytes) {
+    const blackbox_file_be_t *be = (const blackbox_file_be_t *)h->be;
+    return (h->max_records && be->records[0] + lines > blackbox__file_share(h->max_records, be->gens)) ||
+           (h->max_bytes && (size_t)be->size[0] + bytes > (size_t)blackbox__file_share(h->max_bytes, be->gens));
+}
+
+static bool blackbox__file_over(const blackbox_handle_t *h) {
+    return (h->max_records && h->count > h->max_records) || (h->max_bytes && h->stored_bytes > h->max_bytes);
+}
+
+/* A file goes, and what it held with it: the active one is emptied, any other removed. Only ever the oldest there is. */
+static void blackbox__file_drop(blackbox_handle_t *h, const unsigned g) {
+    blackbox_file_be_t *be = (blackbox_file_be_t *)h->be;
+    if (g == 0u) {
+        FILE *t = fopen(be->path, "w");
+        if (t) (void)fclose(t);
+    } else
+        (void)remove(blackbox__file_name(be, g, be->na));
+    h->count = (h->count > be->records[g]) ? h->count - be->records[g] : 0u;
+    h->stored_bytes = (h->stored_bytes > be->size[g]) ? h->stored_bytes - be->size[g] : 0u;
+    be->base += be->size[g];
+    be->size[g] = 0u;
+    be->records[g] = 0u;
+}
+
+/* The active file is turned over: to .1, each behind it one further back, and the last of them dropped first if there is
+ * no room behind it. With no file behind it at all (generations 0), it is the one dropped. A rename, never a rewrite. */
+static void blackbox__file_turn(blackbox_handle_t *h) {
+    blackbox_file_be_t *be = (blackbox_file_be_t *)h->be;
+    if (be->gens == 0u) {
+        blackbox__file_drop(h, 0u);
+        return;
+    }
+    if (be->size[be->gens] || be->records[be->gens])
+        blackbox__file_drop(h, be->gens);
+    for (unsigned g = be->gens - 1u; g >= 1u; g--)
+        if (be->size[g] || be->records[g]) {
+            (void)rename(blackbox__file_name(be, g, be->na), blackbox__file_name(be, g + 1u, be->nb));
+            be->size[g + 1u] = be->size[g];
+            be->records[g + 1u] = be->records[g];
+            be->size[g] = 0u;
+            be->records[g] = 0u;
+        }
+    (void)rename(be->path, blackbox__file_name(be, 1u, be->nb));
+    be->size[1] = be->size[0];
+    be->records[1] = be->records[0];
+    be->size[0] = 0u;
+    be->records[0] = 0u;
+}
+
+/* The oldest files go while a bound is passed -- never the active one, which a write turns over first, as the flash log
+ * never gives up the sector it writes in. So a store with nothing behind its active file is over a lowered bound until the
+ * next write turns it over. */
+static void blackbox__file_trim(blackbox_handle_t *h) {
+    blackbox_file_be_t *be = (blackbox_file_be_t *)h->be;
+    for (unsigned g = be->gens; g >= 1u && blackbox__file_over(h); g--)
+        if (be->size[g] || be->records[g])
+            blackbox__file_drop(h, g);
 }
 #endif
 
@@ -322,7 +440,13 @@ static void blackbox__flash_hdr_write(const esp_partition_t *p, uint32_t sec_off
     (void)esp_partition_write(p, sec_off, hdr, BLACKBOX_FLASH_HDR);
 }
 
-/* Records in one sector (walk framed cells until an erased/zero len, or the sector fills). */
+/* Records in one sector (walk framed cells until an erased/zero len, or the sector fills), and
+ * their bytes AS EVERY BACKEND COUNTS THEM: the line with its newline, which is what an append adds
+ * to `stored_bytes` -- the newline is not stored here, so it is counted back. Until 2026-12-22 this
+ * counted the payload alone, so each record evicted left a byte behind in `stored_bytes`, and the
+ * recovered figure was below the running one: harmless while nothing read the bytes as a bound,
+ * and a ratchet once max_bytes is one (the count drifts past the cap for good, and every sector
+ * but the write sector is erased at each record). */
 static uint32_t blackbox__flash_sec_records(const esp_partition_t *p, uint32_t sec_off, uint32_t *bytes, uint32_t *end_off) {
     uint32_t off = sec_off + BLACKBOX_FLASH_HDR;
     const uint32_t end = sec_off + BLACKBOX_FLASH_SECTOR;
@@ -331,7 +455,7 @@ static uint32_t blackbox__flash_sec_records(const esp_partition_t *p, uint32_t s
         uint16_t len = 0;
         (void)esp_partition_read(p, off, &len, 2);
         if (len == BLACKBOX_FLASH_ERASED || len == 0 || off + 2u + (uint32_t)len > end) break;
-        n++; b += (uint32_t)len; off += 2u + (uint32_t)len;
+        n++; b += (uint32_t)len + 1u; off += 2u + (uint32_t)len;
     }
     if (bytes)   *bytes = b;
     if (end_off) *end_off = off;                  /* first free slot in this sector */
@@ -376,7 +500,10 @@ static void blackbox__flash_recover(blackbox_handle_t *h) {
 }
 
 /* Append one framed record; on sector advance, evict the sector being reused (adjust count/bytes). */
-/* DROP WHOLE OLDEST SECTORS UNTIL THE RECORD CAP IS MET.
+/* DROP WHOLE OLDEST SECTORS UNTIL BOTH CAPS ARE MET: the record cap (2026-12-08), and the byte cap
+ * since 2026-12-22, which this backend accepted, reported and ignored as it once did the record cap.
+ * The partition bounds the bytes it CAN hold; the cap bounds what it SHOULD, below that -- an owner's
+ * limit on what a dump puts on the air, whatever the partition can take (iotdata I.88 (6)).
  *
  * The flash log already evicts a sector when the write head catches the oldest one, but that is
  * expiry by PARTITION size and it was the only bound this backend had: `max_records` was accepted
@@ -402,10 +529,10 @@ static void blackbox__flash_recover(blackbox_handle_t *h) {
  * `oldest_sec` one sector towards `wsec`, so it either meets the cap or runs out of sectors. */
 static void blackbox__flash_cap(blackbox_handle_t *h) {
     blackbox_flash_be_t *be = (blackbox_flash_be_t *)h->be;
-    if (!be || !h->max_records)
+    if (!be || (!h->max_records && !h->max_bytes))
         return;
     const uint32_t wsec = (be->w_off - 1u) / BLACKBOX_FLASH_SECTOR;
-    while (h->count > h->max_records && be->oldest_sec != wsec) {
+    while (((h->max_records && h->count > h->max_records) || (h->max_bytes && h->stored_bytes > h->max_bytes)) && be->oldest_sec != wsec) {
         uint32_t eb = 0;
         const uint32_t er = blackbox__flash_sec_records(be->part, be->oldest_sec * BLACKBOX_FLASH_SECTOR, &eb, NULL);
         h->count = (h->count > er) ? h->count - er : 0;
@@ -443,7 +570,7 @@ static int blackbox__flash_append(blackbox_handle_t *h, const char *payload, uin
     if (len && esp_partition_write(be->part, be->w_off + 2u, payload, len) != ESP_OK) return -1;
     be->w_off += rec;
     be->has_data = true;
-    blackbox__flash_cap(h); /* the record cap, applied as the log grows rather than only at wrap */
+    blackbox__flash_cap(h); /* the caps, applied as the log grows rather than only at wrap */
     return 0;
 }
 #endif /* BLACKBOX_PERSIST_ESP_FLASH */
@@ -585,6 +712,16 @@ int blackbox_init(blackbox_handle_t *h, const blackbox_config_t *cfg) {
     blackbox_file_be_t *be = (blackbox_file_be_t *)calloc(1, sizeof(*be));
     if (!be) return -1;
     be->path = cfg->persist_arg ? cfg->persist_arg : "blackbox.csv";
+    be->gens = cfg->generations;
+    be->name_sz = strlen(be->path) + 8u;        /* ".255" and a NUL */
+    be->na = (char *)malloc(be->name_sz);
+    be->nb = (char *)malloc(be->name_sz);
+    be->size = (uint32_t *)calloc(be->gens + 1u, sizeof(uint32_t));
+    be->records = (uint32_t *)calloc(be->gens + 1u, sizeof(uint32_t));
+    if (!be->na || !be->nb || !be->size || !be->records) {
+        free(be->na); free(be->nb); free(be->size); free(be->records); free(be);
+        return -1;
+    }
     /* The file is NOT created here. It used to be opened for append just to prove the path was
        writable, which left an empty file behind on every run -- including runs with the recorder
        disabled, which never write anything at all. The flush path opens with "a" and creates it
@@ -685,40 +822,24 @@ int blackbox_flush(blackbox_handle_t *h) {
 #if BLACKBOX_PERSIST == BLACKBOX_PERSIST_FILE
     if (h->pool_len == 0) return 0;
     blackbox_file_be_t *be = (blackbox_file_be_t *)h->be;
-    /* Byte bound: rotate the active file (→ .old) before it would exceed max_bytes. stored_bytes
-       tracks active-file + staged, so this fires once the pending flush would push it over. Total
-       footprint stays under ~2×max_bytes (active + one backup); a rename, not a rewrite. */
-    if (h->max_bytes && h->stored_bytes > h->max_bytes) {
-        const uint8_t gens = h->cfg->generations;
-        if (gens == 0) {
-            FILE *tf = fopen(be->path, "w");    /* overwrite — no backup (~1× footprint) */
-            if (tf) (void)fclose(tf);
-        } else {                                /* generational: shift .N-1→.N … .1→.2, active→.1 */
-            const size_t sz = strlen(be->path) + 6;   /* path + ".NNN" + NUL */
-            char *from = (char *)malloc(sz), *to = (char *)malloc(sz);
-            if (from && to) {
-                for (int g = (int)gens - 1; g >= 1; g--) {   /* oldest (.gens) is overwritten/dropped */
-                    (void)snprintf(from, sz, "%s.%d", be->path, g);
-                    (void)snprintf(to, sz, "%s.%d", be->path, g + 1);
-                    (void)rename(from, to);     /* ENOENT if .g absent — harmless */
-                }
-                (void)snprintf(to, sz, "%s.1", be->path);
-                (void)rename(be->path, to);     /* active → .1 */
-            }
-            free(from); free(to);
-        }
-        h->stored_bytes = (uint32_t)h->pool_len;   /* the active file is now empty */
-        h->count = blackbox__pool_lines(h);
-    }
+    const uint32_t lines = blackbox__pool_lines(h);
+    /* THE ACTIVE FILE IS TURNED OVER BEFORE THE WRITE THAT WOULD TAKE IT PAST ITS SHARE of a bound (the FILE store's note): a
+       rename, not a rewrite, and with no file behind it an overwrite, as it always was. An empty one is not turned over: a
+       write bigger than a share is a piece of its own. */
+    if (be->size[0] > 0u && blackbox__file_full(h, lines, h->pool_len))
+        blackbox__file_turn(h);
     FILE *f = fopen(be->path, "a");
     if (!f) return -1;
     const size_t w = fwrite(h->pool_base, 1, h->pool_len, f);
     (void)fflush(f);
     (void)fclose(f);
+    be->size[0] += (uint32_t)w;                 /* what the file now is, whatever came of the write */
     if (w != h->pool_len) return -1;
+    be->records[0] += lines;
     h->pool_len = 0;                            /* staged bytes are now durable in the file */
     h->flushes++;
     blackbox__pool_sync(h);
+    blackbox__file_trim(h);                     /* and the oldest files go while a bound is passed */
 #elif BLACKBOX_PERSIST == BLACKBOX_PERSIST_ESP_FLASH
     if (h->pool_len == 0) return 0;
     /* Drain the staged pool to the flash log, one framed record per CSV line. Sector eviction
@@ -747,11 +868,18 @@ int blackbox_pull(blackbox_handle_t *h, size_t *cursor, char *line, size_t n) {
 #if BLACKBOX_PERSIST == BLACKBOX_PERSIST_FILE
     if (*cursor == 0) (void)blackbox_flush(h);  /* make staged records visible to the read */
     blackbox_file_be_t *be = (blackbox_file_be_t *)h->be;
-    FILE *f = fopen(be->path, "r");
+    if (*cursor < be->base) *cursor = be->base; /* 0 begins at the oldest, and so does a place whose file has gone */
+    size_t pos = *cursor - be->base;            /* into the files, oldest first */
+    FILE *f = NULL;
+    for (unsigned g = be->gens + 1u; g-- > 0u;) {
+        if (pos >= (size_t)be->size[g]) { pos -= (size_t)be->size[g]; continue; }
+        if ((f = fopen(blackbox__file_name(be, g, be->na), "r")) != NULL && fseek(f, (long)pos, SEEK_SET) == 0 && fgets(line, (int)n, f) != NULL)
+            break;
+        if (f) { (void)fclose(f); f = NULL; }
+        *cursor += (size_t)be->size[g] - pos;   /* a file that cannot be read where it says it can: past it, to the next */
+        pos = 0;
+    }
     if (!f) return 0;
-    if (fseek(f, (long)*cursor, SEEK_SET) != 0) { (void)fclose(f); return 0; }
-    char *g = fgets(line, (int)n, f);
-    if (!g) { (void)fclose(f); return 0; }
     /* DID THE WHOLE RECORD FIT? fgets stops at n-1 and leaves the rest of the line in the file, so
      * without this the next pull would return the TAIL as if it were a record of its own -- one
      * silent truncation turning into two plausible records. Skip to the newline, report it. */
@@ -761,7 +889,7 @@ int blackbox_pull(blackbox_handle_t *h, size_t *cursor, char *line, size_t n) {
         while ((c = fgetc(f)) != EOF && c != '\n') { }
         toolong = (c != EOF || strlen(line) == n - 1);
     }
-    *cursor = (size_t)ftell(f);
+    *cursor += (size_t)ftell(f) - pos;
     (void)fclose(f);
     if (toolong) return BLACKBOX_PULL_TOOLONG;
 #elif BLACKBOX_PERSIST == BLACKBOX_PERSIST_ESP_FLASH
@@ -820,8 +948,16 @@ void blackbox_clear(blackbox_handle_t *h) {
     blackbox__pool_sync(h);
 #if BLACKBOX_PERSIST == BLACKBOX_PERSIST_FILE
     blackbox_file_be_t *be = (blackbox_file_be_t *)h->be;
-    FILE *f = fopen(be->path, "w");             /* truncate */
-    if (f) (void)fclose(f);
+    for (unsigned g = 0; g <= be->gens; g++) {  /* the active file emptied, and every file behind it gone: they are the store too */
+        if (g == 0u) {
+            FILE *f = fopen(be->path, "w");
+            if (f) (void)fclose(f);
+        } else
+            (void)remove(blackbox__file_name(be, g, be->na));
+        be->base += be->size[g];                /* a place from before is no place now: it goes on from the oldest */
+        be->size[g] = 0u;
+        be->records[g] = 0u;
+    }
 #elif BLACKBOX_PERSIST == BLACKBOX_PERSIST_ESP_FLASH
     blackbox_flash_be_t *be = (blackbox_flash_be_t *)h->be;
     (void)esp_partition_erase_range(be->part, 0, (size_t)be->nsec * BLACKBOX_FLASH_SECTOR);
@@ -833,9 +969,12 @@ void blackbox_clear(blackbox_handle_t *h) {
 
 void blackbox_expire(blackbox_handle_t *h) {
     if (!h) return;
-#if BLACKBOX_PERSIST != BLACKBOX_PERSIST_NONE
-    (void)blackbox_flush(h);        /* FILE: rotation enforces the byte bound. ESP_FLASH: the log
-                                       self-evicts by sector as it wraps — flush just persists staged. */
+#if BLACKBOX_PERSIST == BLACKBOX_PERSIST_FILE
+    (void)blackbox_flush(h);        /* FILE: what is staged is written, the active file turned over if it must be, */
+    blackbox__file_trim(h);         /* and a bound lowered drops the oldest files now (2026-12-22) */
+#elif BLACKBOX_PERSIST == BLACKBOX_PERSIST_ESP_FLASH
+    (void)blackbox_flush(h);        /* persist what is staged, then the caps: a bound lowered NOW */
+    blackbox__flash_cap(h);         /* applies now (2026-12-22), where it waited for the next append */
 #else
     blackbox__enforce_bound(h);     /* NONE: evict oldest to fit max_records / max_bytes */
 #endif
@@ -966,6 +1105,12 @@ void blackbox_filter_clear(blackbox_handle_t *h) {
 
 void blackbox_deinit(blackbox_handle_t *h) {
     if (!h) return;
+#if BLACKBOX_PERSIST == BLACKBOX_PERSIST_FILE
+    if (h->be) {
+        blackbox_file_be_t *be = (blackbox_file_be_t *)h->be;
+        free(be->na); free(be->nb); free(be->size); free(be->records);
+    }
+#endif
 #if BLACKBOX_PERSIST != BLACKBOX_PERSIST_NONE
     if (h->be) { free(h->be); h->be = NULL; }   /* FILE + ESP_FLASH allocate a backend struct */
 #endif

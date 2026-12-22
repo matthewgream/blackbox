@@ -2,6 +2,7 @@
  * Build via the Makefile (`make test`), which runs it once for PERSIST_NONE and once for PERSIST_FILE.
  * SPDX-License-Identifier: CC-BY-NC-SA-4.0 */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <assert.h>
 
@@ -17,6 +18,34 @@ static int enc_evt(const blackbox_struct_config_t *sc, const void *d, char *o, s
 /* NOT critical: these suites stage records and flush them deliberately, which is the whole
    point of the batching and panic cases below -- a critical type would flush on every insert. */
 static const blackbox_struct_config_t cfg_evt = { "LC", enc_evt, NULL, false };
+
+#if BLACKBOX_PERSIST == 1
+/* line = "LC,<clock>,<reason>,<bootcount>": the bootcount is the field after the third comma (the clock holds none). */
+static int line_idx(const char *line) {
+    int c = 0;
+    for (const char *p = line; *p; p++)
+        if (*p == ',' && ++c == 3) return atoi(p + 1);
+    return -1;
+}
+/* A WALK OF THE WHOLE STORE: how many records, the bytes they are (each with its newline), the first and the last bootcount,
+   and whether each was one more than the one before it. */
+typedef struct { uint32_t records, bytes; int first, last; bool run; } walked_t;
+static walked_t walk_all(blackbox_handle_t *h) {
+    walked_t w = { 0u, 0u, -1, -1, true };
+    size_t cur = 0;
+    char line[BLACKBOX_LINE_MAX];
+    int r;
+    while ((r = blackbox_pull(h, &cur, line, sizeof line)) > 0) {
+        const int ix = line_idx(line);
+        if (w.last >= 0 && ix != w.last + 1) w.run = false;
+        if (w.first < 0) w.first = ix;
+        w.last = ix;
+        w.records++;
+        w.bytes += (uint32_t)r + 1u;
+    }
+    return w;
+}
+#endif
 
 int main(void) {
     static char pool[512];
@@ -99,26 +128,97 @@ int main(void) {
 #if BLACKBOX_PERSIST != 1                                 /* NONE ring */
     assert(st.count == 2);                                /* only the 2 newest kept */
     printf("  bound ok (NONE kept %u of 4)\n", st.count);
-#else                                                     /* FILE — byte-bound rotation */
-    remove("/tmp/bb_test.csv.1"); remove("/tmp/bb_test.csv.2");
-    remove("/tmp/bb_test.csv.3"); remove("/tmp/bb_test.csv.4");
-    /* generational: keep 3 backups (.1 .. .3), oldest dropped */
-    blackbox_config_t gcfg = cfg; gcfg.generations = 3; gcfg.max_bytes = 60;
-    blackbox_handle_t gh; assert(blackbox_init(&gh, &gcfg) == 0); blackbox_clear(&gh);
-    for (int i = 0; i < 40; i++) { evt_t eb = { (uint8_t)i, (uint8_t)i }; (void)blackbox_insert(&gh, &cfg_evt, &eb); (void)blackbox_flush(&gh); }
-    { FILE *f1 = fopen("/tmp/bb_test.csv.1", "r"); assert(f1); (void)fclose(f1);
-      FILE *f3 = fopen("/tmp/bb_test.csv.3", "r"); assert(f3); (void)fclose(f3);
-      FILE *f4 = fopen("/tmp/bb_test.csv.4", "r"); assert(f4 == NULL); }   /* capped at 3 */
-    printf("  bound ok (FILE generations=3: .1/.2/.3 kept, .4 dropped)\n");
-    blackbox_deinit(&gh);
-    /* overwrite: generations=0 → no backup */
-    remove("/tmp/bb_test.csv.1");
-    blackbox_config_t ocfg = cfg; ocfg.generations = 0; ocfg.max_bytes = 60;
-    blackbox_handle_t oh; assert(blackbox_init(&oh, &ocfg) == 0); blackbox_clear(&oh);
-    for (int i = 0; i < 40; i++) { evt_t eb = { (uint8_t)i, (uint8_t)i }; (void)blackbox_insert(&oh, &cfg_evt, &eb); (void)blackbox_flush(&oh); }
-    { FILE *nf = fopen("/tmp/bb_test.csv.1", "r"); assert(nf == NULL); }   /* overwrite → no backup */
-    printf("  bound ok (FILE generations=0: overwrite, no backup)\n");
-    blackbox_deinit(&oh);
+#else                                                     /* FILE — whole files: the active one and those behind it */
+    /* THE FILE STORE IS PIECES (2026-12-22, iotdata I.88 (6)): a bound is cut into generations + 1 of them, and every file is
+       the store. They were BACKUPS until then, which no walk read, so a turn left the store all but empty; and max_records was
+       not applied at all. The records here are fourteen to sixteen bytes. */
+    {   /* THE BYTES: 240 in four pieces of 60, three records to a file; a walk reads every file, oldest first */
+        blackbox_config_t gcfg = cfg; gcfg.generations = 3; gcfg.max_bytes = 240;
+        blackbox_handle_t gh; assert(blackbox_init(&gh, &gcfg) == 0); blackbox_clear(&gh);
+        for (int i = 0; i < 40; i++) {
+            evt_t eb = { (uint8_t)i, (uint16_t)i };
+            assert(blackbox_insert(&gh, &cfg_evt, &eb) == 0 && blackbox_flush(&gh) == 0);
+            blackbox_status(&gh, &st);
+            assert(st.bytes <= 240u);                        /* never above the bound, after any write */
+        }
+        const walked_t w = walk_all(&gh);
+        assert(w.records == st.count && w.bytes == st.bytes); /* what it says is what a walk reads, every file of it */
+        assert(w.run && w.last == 39 && st.count >= 10u);     /* the newest, a run back from it, and three files' worth behind */
+        { FILE *f3 = fopen("/tmp/bb_test.csv.3", "r"); assert(f3); (void)fclose(f3);
+          FILE *f4 = fopen("/tmp/bb_test.csv.4", "r"); assert(f4 == NULL); }   /* three behind it, and no more */
+        printf("  bound ok (FILE bytes: the newest %u records, %u of 240 bytes, every file read)\n", st.count, st.bytes);
+        blackbox_clear(&gh);
+        { FILE *f1 = fopen("/tmp/bb_test.csv.1", "r"); assert(f1 == NULL); }   /* a clear is every file: every file is the store */
+        blackbox_deinit(&gh);
+    }
+    {   /* THE RECORDS, which no file store applied until then: ten, in four pieces of two */
+        blackbox_config_t rcfg = cfg; rcfg.generations = 3; rcfg.max_records = 10;
+        blackbox_handle_t rh; assert(blackbox_init(&rh, &rcfg) == 0); blackbox_clear(&rh);
+        for (int i = 0; i < 40; i++) {
+            evt_t eb = { 1u, (uint16_t)i };
+            assert(blackbox_insert(&rh, &cfg_evt, &eb) == 0 && blackbox_flush(&rh) == 0);
+            blackbox_status(&rh, &st);
+            assert(st.count <= 10u);
+        }
+        walked_t w = walk_all(&rh);
+        assert(w.records == st.count && w.run && w.last == 39 && st.count >= 7u);   /* three files of two behind, and the newest */
+        printf("  bound ok (FILE records: the newest %u of 40, at most 10)\n", st.count);
+
+        /* A BOUND LOWERED IS APPLIED WHEN IT IS SET: the oldest files go at once, down to the active one */
+        blackbox_bound(&rh, 3u, 0u);
+        blackbox_status(&rh, &st);
+        w = walk_all(&rh);
+        assert(st.count <= 3u && w.records == st.count && w.last == 39);
+        printf("  bound lowered ok (FILE: %u left, the newest)\n", st.count);
+
+        /* A PLACE KEPT FROM BEFORE ITS FILE WENT goes on from the oldest there is -- what was next after it -- and not from
+           wherever its bytes now fall */
+        blackbox_bound(&rh, 10u, 0u);
+        for (int i = 40; i < 50; i++) { evt_t eb = { 1u, (uint16_t)i }; assert(blackbox_insert(&rh, &cfg_evt, &eb) == 0 && blackbox_flush(&rh) == 0); }
+        size_t place = 0;
+        char rec[BLACKBOX_LINE_MAX];
+        assert(blackbox_pull(&rh, &place, rec, sizeof rec) > 0);
+        const int had = line_idx(rec);                        /* the oldest, in the oldest file */
+        for (int i = 50; i < 60; i++) { evt_t eb = { 1u, (uint16_t)i }; assert(blackbox_insert(&rh, &cfg_evt, &eb) == 0 && blackbox_flush(&rh) == 0); }
+        assert(blackbox_pull(&rh, &place, rec, sizeof rec) > 0);
+        const int got = line_idx(rec);
+        w = walk_all(&rh);
+        assert(got == w.first && got > had + 1);              /* the oldest there is now, and nothing older */
+        printf("  place kept ok (FILE: read %d, its file went, went on at %d)\n", had, got);
+
+        /* AND A START FINDS EVERY FILE, as the store it is */
+        blackbox_status(&rh, &st);
+        const uint32_t count = st.count, bytes = st.bytes;
+        blackbox_deinit(&rh);
+        assert(blackbox_init(&rh, &rcfg) == 0);
+        blackbox_status(&rh, &st);
+        w = walk_all(&rh);
+        assert(st.count == count && st.bytes == bytes && w.records == count && w.bytes == bytes && w.run && w.last == 59);
+        printf("  started again ok (FILE: %u records found in its files)\n", count);
+        blackbox_clear(&rh);
+        blackbox_deinit(&rh);
+    }
+    {   /* NO FILE BEHIND IT (generations 0): one piece, the file emptied before the write that would pass a bound, as it always was */
+        blackbox_config_t ocfg = cfg; ocfg.generations = 0; ocfg.max_bytes = 60;
+        blackbox_handle_t oh; assert(blackbox_init(&oh, &ocfg) == 0); blackbox_clear(&oh);
+        for (int i = 0; i < 40; i++) {
+            evt_t eb = { (uint8_t)i, (uint16_t)i };
+            assert(blackbox_insert(&oh, &cfg_evt, &eb) == 0 && blackbox_flush(&oh) == 0);
+            blackbox_status(&oh, &st);
+            assert(st.bytes <= 60u && st.count >= 1u);
+        }
+        { FILE *nf = fopen("/tmp/bb_test.csv.1", "r"); assert(nf == NULL); }   /* overwrite: nothing behind it */
+        blackbox_bound(&oh, 3u, 0u);                          /* and the records the same way */
+        for (int i = 40; i < 50; i++) {
+            evt_t eb = { 1u, (uint16_t)i };
+            assert(blackbox_insert(&oh, &cfg_evt, &eb) == 0 && blackbox_flush(&oh) == 0);
+            blackbox_status(&oh, &st);
+            assert(st.count >= 1u && st.count <= 3u);
+        }
+        printf("  bound ok (FILE generations=0: overwrite, bytes and records alike)\n");
+        blackbox_clear(&oh);
+        blackbox_deinit(&oh);
+    }
 #endif
     blackbox_bound(&h, 0, 0);
     blackbox_clear(&h);
@@ -214,20 +314,28 @@ int main(void) {
         assert(st.count == 8);
         blackbox_deinit(&r);
 
-        /* THE BOUND: eight records of fourteen bytes are there, and the file is full long before this run has written as much */
-        blackbox_config_t c3 = c1; c3.pool = pools[2]; c3.max_bytes = (uint32_t)size + 60u; c3.generations = 1;
+        /* THE BOUND, ON THE FILES TOGETHER (2026-12-22): eight records are there, and the file that holds them is already past
+           its share -- the bound in two pieces, with one file behind the active one -- so the first write turns it over. It is
+           not lost: the file behind is the store too, as it was not until then. It goes, whole, when the bound is passed. */
+        long eight = 0;                                      /* the file as it is now, not as it was at five */
+        { FILE *f = fopen(path, "r"); assert(f && fseek(f, 0, SEEK_END) == 0); eight = ftell(f); (void)fclose(f); }
+        blackbox_config_t c3 = c1; c3.pool = pools[2]; c3.max_bytes = (uint32_t)eight + 60u; c3.generations = 1;
         assert(blackbox_init(&r, &c3) == 0);
-        uint32_t wrote = 0;
-        for (int i = 0; i < 40; i++) {
-            evt_t e = { 8, 400 };
-            assert(blackbox_insert(&r, &cfg_evt, &e) == 0 && blackbox_flush(&r) == 0);
-            FILE *f = fopen("/tmp/bb_test_again.csv.1", "r");
-            if (f) { (void)fclose(f); break; }
-            wrote += 14u;
-        }
-        assert(wrote < c3.max_bytes / 2u);                   /* what was there counted towards it */
+        { evt_t e = { 8, 400 }; assert(blackbox_insert(&r, &cfg_evt, &e) == 0 && blackbox_flush(&r) == 0); }
+        { FILE *f = fopen("/tmp/bb_test_again.csv.1", "r"); assert(f != NULL); (void)fclose(f); }   /* what was there counted */
         blackbox_status(&r, &st);
-        assert(st.count == 1 && st.bytes < 20u);             /* and after it, only what is in the new file */
+        assert(st.count == 9u);                              /* and is there to be read: the eight, and the new one */
+        { const walked_t w = walk_all(&r); assert(w.records == 9u && w.bytes == st.bytes && w.last == 400); }
+        uint32_t k = 1u;
+        while (k < 40u && st.count > k) {                    /* until the eight go */
+            evt_t e = { 8, (uint16_t)(400u + k) };
+            assert(blackbox_insert(&r, &cfg_evt, &e) == 0 && blackbox_flush(&r) == 0);
+            k++;
+            blackbox_status(&r, &st);
+            assert(st.bytes <= c3.max_bytes);
+        }
+        assert(st.count == k && k > 1u);                     /* together, as their file went, and not before a write passed the bound */
+        { FILE *f = fopen("/tmp/bb_test_again.csv.1", "r"); assert(f == NULL); }
         blackbox_deinit(&r);
 
         /* A LINE THAT WAS NEVER FINISHED, as a cut of the power leaves one: no record, until something ends it */

@@ -189,6 +189,43 @@ int main(void) {
              (unsigned)walked, (unsigned)at_cap);
     }
 
+    /* THE BYTE CAP, AS THE RECORD CAP IS (2026-12-22, iotdata I.88 (6): "MAX_BYTES should not be ignored for ESP32").
+     * `max_bytes` reached this backend as `max_records` once did -- from config, reported as `bound=`, and then ignored:
+     * the partition was the only byte bound. It drops whole oldest SECTORS as the record cap does, so the bytes settle
+     * BELOW the cap and never above it; and a cap set is applied when it is set, not at the next record.
+     *
+     * AND THE BYTES MEAN WHAT THEY SAY, which they did not: an append counts its line with its newline, as every backend
+     * does, and a sector's records were counted -- at each eviction, and at recovery -- without it. So the bytes rose by
+     * one for every record ever evicted, and came back lower after a reboot: harmless with no byte cap, a ratchet with
+     * one. Twice round the partition first, so that sectors WERE evicted before the bytes are summed. Self-calibrating,
+     * as the record cap is: the cap is half of what the partition was seen to hold. */
+    blackbox_clear(&h2);
+    blackbox_bound(&h2, 0u, 0u);
+    for (uint32_t i = 0; i < partition_records * 2u; i++) { evt_t e = { 7u, (uint16_t)i }; assert(blackbox_insert(&h2, &cfg_evt, &e) == 0); assert(blackbox_flush(&h2) == 0); }
+    blackbox_status(&h2, &st);
+    const uint32_t partition_bytes = st.bytes;
+    { size_t cur = 0; char line[BLACKBOX_LINE_MAX]; uint32_t k = 0, sum = 0; int r;
+      while ((r = blackbox_pull(&h2, &cur, line, sizeof line)) > 0) { k++; sum += (uint32_t)r + 1u; }
+      assert(k == st.count && sum == st.bytes); }            /* each line's bytes with its newline, after evictions */
+    blackbox_deinit(&h2);
+    memset(pool, 0, sizeof pool);                            /* a reboot: the bytes recovered from the sectors */
+    assert(blackbox_init(&h2, &cfg) == 0);
+    blackbox_status(&h2, &st);
+    assert(st.bytes == partition_bytes);                     /* the figure it ran with, not one byte a record below it */
+    printf("  esp-flash bytes are each line with its newline, through evictions and a reboot (%u)\n", (unsigned)partition_bytes);
+    const uint32_t byte_cap = partition_bytes / 2u;
+    blackbox_bound(&h2, 0u, byte_cap);
+    blackbox_status(&h2, &st);
+    assert(st.bytes > 0u && st.bytes <= byte_cap);           /* applied when it was set */
+    for (uint32_t i = 0; i < partition_records; i++) { evt_t e = { 7u, (uint16_t)i }; assert(blackbox_insert(&h2, &cfg_evt, &e) == 0); assert(blackbox_flush(&h2) == 0); }
+    blackbox_status(&h2, &st);
+    assert(st.bytes > 0u && st.bytes <= byte_cap);           /* and held, below it, by whole sectors */
+    assert(st.max_bytes == byte_cap && st.count < partition_records);
+    { size_t cur = 0; char line[BLACKBOX_LINE_MAX]; uint32_t k = 0, sum = 0; int r;
+      while ((r = blackbox_pull(&h2, &cur, line, sizeof line)) > 0) { k++; sum += (uint32_t)r + 1u; }
+      assert(k == st.count && sum == st.bytes); }            /* and what it says is what a walk reads */
+    printf("  esp-flash byte cap ok (%u bytes under a cap of %u; the partition holds %u)\n", (unsigned)st.bytes, (unsigned)byte_cap, (unsigned)partition_bytes);
+
     /* DOES A FLASH-BACKED STORE RECOVER THE POOL A PANIC LEFT BEHIND? (iotdata I.12, the open
      * question with the most consequence, filed 2026-12-04 and left unanswered because answering it
      * was thought to need a deliberate-panic firmware.) IT DOES NOT: the distinction a panic turns
